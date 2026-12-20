@@ -72,9 +72,12 @@ def main():
 
     print("\n3 of 4  Installing the side-by-side window...")
     for name in ("captions.py", "compare.py", "updater.py", "icon.ico", "version.json"):
-        shutil.copy2(HERE / name, APP / name)
+        if (HERE / name).exists() and HERE != APP:
+            shutil.copy2(HERE / name, APP / name)
     if not (APP / "church words.txt").exists():
-        shutil.copy2(HERE / "church words.txt", APP / "church words.txt")
+        (APP / "church words.txt").write_text(
+            "# Names and church terms for Whisper to listen for, one per line.\n"
+            "# Lines starting with # are ignored.\n", encoding="utf-8")
     if WINDOWS:
         ps = ("$s=New-Object -ComObject WScript.Shell;"
               "$d=[Environment]::GetFolderPath('Desktop');"
@@ -87,7 +90,7 @@ def main():
 
     print("4 of 4  Testing Whisper on this PC...")
     subprocess.run([str(py), "-c", CHECK], check=True, cwd=APP)
-    print("\nDONE. Open 'Captions Side by Side' from the desktop.")
+    print("\nDONE. Open Church Captions again and pick Whisper in the sidebar.")
 
 
 if __name__ == "__main__":

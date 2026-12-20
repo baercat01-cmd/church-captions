@@ -1,10 +1,11 @@
 {
-  "version": 8,
-  "notes": "Fix mistakes live, here or from another computer on the same Wi-Fi.",
+  "version": 9,
+  "notes": "Type right in the captions, movable margins, letter-by-letter writing, Parakeet or Whisper, and a new sidebar.",
   "files": {
-    "captions.py": "d3f85d039b0ea9b8b5082f2d6f3ddfefa3f11da13b4e3b220d7f77add7706d35",
-    "compare.py": "833126477a010d47b936d60655dce58dfd6a543f79198664a36e31e3de5f2d29",
+    "captions.py": "5f2e742a2ec98b949b4037cdd337fa64b8cbb89ec18988d3e0248a8d980690da",
+    "compare.py": "fc3478b96ac8f4775f6f8c283fc676e0d66947ce746b98b44ab58d88f0354fe9",
     "updater.py": "5b1271bebd42833b85e58d9ea5b3346d2a48c056e9ad537a8a695b0af65e6e72",
-    "icon.ico": "1e05515e117d87546795fd87389e5d44a9151a22ee1960c5d3af31af731e60a9"
+    "icon.ico": "1e05515e117d87546795fd87389e5d44a9151a22ee1960c5d3af31af731e60a9",
+    "install_whisper.py": "80940e42284156a113daf22fd6d149ebd1647701891aa751872566a730eb5c91"
   }
 }

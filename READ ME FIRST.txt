@@ -16,10 +16,11 @@ Do it during the week, not right before a service. The files it replaced are
 kept in "previous version" in %LOCALAPPDATA%\ChurchCaptions.
 To update from a zip instead, extract it and double-click install.py.
 
-ADD WHISPER (optional)
-Double-click install_whisper.py. It downloads about 3 GB, then puts
-"Captions Side by Side" on the desktop. Add names to "church words.txt" in
-%LOCALAPPDATA%\ChurchCaptions to help Whisper recognize them.
+WHISPER (optional)
+In the sidebar, pick Whisper under Speech model. If it isn't installed, press
+Install Whisper. It downloads about 3 GB in its own window. If Whisper can't run
+well on this computer, the program goes back to Parakeet by itself. Add names to
+"church words.txt" in %LOCALAPPDATA%\ChurchCaptions to help Whisper.
 
 USE IT (no internet needed)
 1. Plug in the soundboard interface.
@@ -28,25 +29,23 @@ USE IT (no internet needed)
 3. Pick the sound input in the sidebar and press Start captions. The sidebar
    closes by itself. The three lines at the top right open it again.
    The level bar should move when someone talks, without turning red.
-4. Everything is in the sidebar: start and stop, text size, colors, letters,
-   transcripts and testing. The three lines turn red if the sound drops out.
+4. Everything is in the sidebar: start and stop, text, colors, speech model and
+   transcripts. Drag the lines beside the text to change its margins.
+   The three lines turn red if the sound drops out.
 5. Minimize keeps the captions running. X asks before it stops and closes.
    F11 fills the screen with no title bar; Esc brings it back.
 6. Scroll up any time to read earlier text. "Jump to live" goes back.
 
 FIXING MISTAKES DURING THE SERVICE
-On this computer: double-click the wrong words, fix them and press Enter.
+On this computer: click in the captions and type, like a document. Ctrl+Z undoes.
 On another computer on the same Wi-Fi:
 1. In the sidebar, press Edit from another computer. The first time, Windows
    asks about the firewall. Choose Allow.
 2. On the other computer, open the address shown in any web browser and enter
    the PIN. Nothing needs to be installed.
-3. Click a line, fix it and press Enter. Everyone gets the fix right away.
+3. Click anywhere in the text and type. Enter or clicking away saves it.
 A line can be fixed once its phrase is finished. "Always fix it" makes the
 program correct that word by itself from then on. Undo that in "word fixes.txt".
-
-TEST FIRST
-"Test with a recording" runs a WAV, MP3 or FLAC file at normal speed.
 
 IF SOMETHING IS WRONG
 - Level bar moves but no words: try Channel = Left, then Right.

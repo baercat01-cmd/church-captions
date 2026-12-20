@@ -209,7 +209,7 @@ class App:
             t.frame.grid(row=1, column=i, sticky="nsew", padx=1)
         self.style()
         self.refresh()
-        if cfg.get("input") in self.input["values"]:
+        if cfg.get("input") in list(self.input["values"]):
             self.input.set(cfg["input"])
         threading.Thread(target=self.load, daemon=True).start()
         r.after(50, self.poll)

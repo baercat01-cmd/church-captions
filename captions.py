@@ -28,8 +28,8 @@ FIXES = HERE / "word fixes.txt"
 RATE = 16000
 WIN = 512                 # samples per voice-detector step
 PREROLL = int(0.4 * RATE)  # audio kept from before speech was detected
-SOFT_MAX = 12.0           # after this many seconds, lock in finished sentences
-HARD_MAX = 20.0           # never let one phrase grow longer than this
+SOFT_MAX = 7.0            # after this many seconds, lock in finished sentences
+HARD_MAX = 14.0           # never let one phrase grow longer than this
 
 
 class Resampler:
@@ -455,7 +455,7 @@ class Doc:
 
     def edit(self, i, text, base, who):
         """Returns (problem, suggested always-fix)."""
-        text = " ".join(text.split())[:2000]
+        text = tidy(text)
         with self.cond:
             if not 0 <= i < len(self.lines):
                 return "That line isn't there any more.", None
@@ -471,6 +471,16 @@ class Doc:
         if text != old:
             self.changed(copy)
         return "", one_change(old, text)
+
+    def put(self, i, text, who):
+        """Save what was typed straight into the captions on this computer."""
+        with self.cond:
+            other = self._other(i, who)
+            if other:
+                return f"{other} is fixing this line."
+            if self.lines[i]["text"] != text:
+                self.lines[i].update(text=text, by=who[0], rev=self._bump())
+            return ""
 
     def since(self, rev, epoch, wait=20):
         with self.cond:
@@ -596,13 +606,13 @@ header{position:sticky;top:0;background:#1f2937;color:#fff;padding:10px 20px;dis
 header b{font-size:17px}#state{flex:1;font-size:15px;color:#cbd5e1}#state.bad{color:#fecaca;font-weight:600}
 button{font:600 15px "Segoe UI",system-ui,sans-serif;border:0;border-radius:6px;padding:9px 14px;background:#1d4ed8;color:#fff;cursor:pointer}
 button.quiet{background:#e2dccd;color:#2e2c29}header button{background:#374151}
-button:focus-visible,.line:focus-visible,textarea:focus-visible,input:focus-visible{outline:3px solid #60a5fa;outline-offset:1px}
+button:focus-visible,.line:focus-visible,input:focus-visible{outline:3px solid #60a5fa;outline-offset:1px}
 main{max-width:860px;margin:0 auto;padding:16px 20px 140px}
-.line{padding:8px 12px;border-radius:6px;cursor:text;border-left:4px solid transparent;overflow-wrap:anywhere}
+.line{white-space:pre-wrap;padding:8px 12px;border-radius:6px;cursor:text;border-left:4px solid transparent;overflow-wrap:anywhere}
 .line:hover{background:#e7e0cf}.line.para{margin-top:18px}.line.mine{border-color:#1d4ed8}
 .line small{color:#6b6558;font-size:13px;margin-left:8px}.line.busy{background:#fde9b8;cursor:not-allowed}
 .line.gone{color:#6b6558;font-style:italic}#live{padding:8px 16px;color:#6b6558}
-textarea{width:100%;font:inherit;padding:8px;border:2px solid #1d4ed8;border-radius:6px;background:#fff;color:inherit;resize:vertical}
+textarea{display:block;width:100%;font:inherit;padding:0;border:0;outline:0;background:transparent;color:inherit;resize:none;overflow:hidden}.line.open{background:#fff;border-color:#1d4ed8;box-shadow:0 0 0 1px #d8d0bd}.line.open:hover{background:#fff}
 .row{display:flex;gap:8px;margin-top:6px;align-items:center;flex-wrap:wrap}.err{color:#b91c1c;font-size:15px}
 #offer{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:3px solid #1d4ed8;padding:12px 20px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 #down{position:fixed;right:24px;bottom:24px}[hidden]{display:none!important}
@@ -628,27 +638,33 @@ $("join").onsubmit=async e=>{e.preventDefault();pin=$("pin").value.trim();name=$
  try{await join();mem.set("pin",pin);mem.set("name",name);start()}catch(x){$("jerr").textContent=x.code?x.message:"Can't reach the caption program."}};
 function start(){$("join").hidden=true;$("app").hidden=false;news()}
 function say(t,bad){$("state").textContent=t;$("state").className=bad?"bad":""}
-async function news(){for(;;){try{const d=await call("/news",{rev,epoch});say("Click a line to fix it");take(d)}
+async function news(){for(;;){try{const d=await call("/news",{rev,epoch});say("Click anywhere and type. Enter saves, Esc cancels.");take(d)}
  catch(x){if(x.code===401){try{await join();continue}catch(y){if(y.code===403){location.reload();mem.set("pin","");return}}}
  say("Lost the caption program. Trying again...",true);await wait(2000)}}}
 function take(d){if(d.reset){open=null;clearInterval(beat);lines=[];els=[];$("lines").replaceChildren()}rev=d.rev;epoch=d.epoch;busy=d.busy;
- for(const l of d.lines){lines[l.id]=l;if(!els[l.id]){const e=els[l.id]=document.createElement("div");e.tabIndex=0;e.onclick=()=>edit(l.id);
+ for(const l of d.lines){lines[l.id]=l;if(!els[l.id]){const e=els[l.id]=document.createElement("div");e.tabIndex=0;e.onclick=k=>edit(l.id,spot(e,k));
   e.onkeydown=k=>{if(k.target===e&&k.key==="Enter"){k.preventDefault();edit(l.id)}};$("lines").append(e)}}
  lines.forEach((l,i)=>{if(open!==i)draw(i)});$("live").textContent=d.live;if(follow&&open===null)bottom()}
 function draw(i){const l=lines[i],e=els[i],b=open!==i&&busy[i];e.className="line"+(l.gap==="\n"?" para":"")+(b?" busy":"")+(l.by?" mine":"")+(l.text?"":" gone");
  const n=document.createElement("small");n.textContent=b?b+" is fixing this":l.by?"fixed by "+l.by:"";e.replaceChildren(l.text||"(removed)",n)}
 function bottom(){scrollTo(0,document.body.scrollHeight)}
-async function edit(i){if(open===i)return;if(open!==null){const t=els[open].querySelector("textarea");if(t&&t.value.trim()!==lines[open].text){t.focus();return}await close(true)}
+function spot(e,k){const p=document.caretPositionFromPoint?document.caretPositionFromPoint(k.clientX,k.clientY):null,q=!p&&document.caretRangeFromPoint?document.caretRangeFromPoint(k.clientX,k.clientY):null;
+ const n=p?p.offsetNode:q&&q.startContainer,o=p?p.offset:q&&q.startOffset;return n&&n===e.firstChild?o:null}
+let saving=null;
+async function edit(i,at){if(open===i)return;if(open!==null)await saveNow();if(saving)await saving;if(open!==null)return;
  try{await call("/hold",{id:i,on:true,epoch})}catch(x){say(x.message,true);return}
- open=i;const base={rev:lines[i].rev},e=els[i],t=document.createElement("textarea"),r=document.createElement("div"),s=document.createElement("button"),c=document.createElement("button"),m=document.createElement("span");
- t.value=lines[i].text;t.rows=Math.max(2,Math.ceil(t.value.length/75));t.setAttribute("aria-label","Fix this line");r.className="row";s.textContent="Save";c.textContent="Cancel";c.className="quiet";m.className="err";r.append(s,c,m);e.className="line";e.replaceChildren(t,r);t.focus();
+ open=i;const base={rev:lines[i].rev},e=els[i],t=document.createElement("textarea"),m=document.createElement("div");
+ t.value=lines[i].text;t.rows=1;t.setAttribute("aria-label","Fix this line");m.className="err";e.className="line open";e.replaceChildren(t,m);
+ const fit=()=>{t.style.height="auto";t.style.height=t.scrollHeight+"px"};fit();t.focus({preventScroll:true});const c=at==null?t.value.length:at;t.setSelectionRange(c,c);
  beat=setInterval(()=>call("/hold",{id:i,on:true,epoch}).catch(()=>{}),8000);
- const save=async()=>{if(t.value.trim()===lines[i].text)return close(true);s.disabled=true;try{const d=await call("/edit",{id:i,text:t.value,rev:base.rev,epoch});
-  lines[i]={...lines[i],text:t.value.trim().replace(/\s+/g," "),by:name||"you"};close(false);if(d.offer)ask(d.offer)}
-  catch(x){s.disabled=false;m.textContent=x.code?x.message:"Not saved. Still trying to reach the caption program.";if(x.code===409&&lines[i].rev!==base.rev){base.rev=lines[i].rev;m.textContent+=' Now: "'+lines[i].text+'"'}}};
- s.onclick=x=>{x.stopPropagation();save()};c.onclick=x=>{x.stopPropagation();close(true)};
- t.onkeydown=k=>{if(k.key==="Enter"&&!k.shiftKey){k.preventDefault();save()}else if(k.key==="Escape")close(true)}}
-async function close(release){const i=open;if(i===null)return;open=null;clearInterval(beat);draw(i);els[i].focus({preventScroll:true});if(release)try{await call("/hold",{id:i,on:false,epoch})}catch(x){}if(follow)bottom()}
+ const save=async()=>{const v=t.value.trim();if(v===lines[i].text)return close(true);try{const d=await call("/edit",{id:i,text:v,rev:base.rev,epoch});
+  lines[i]={...lines[i],text:v,by:name||"you"};close(false);if(d.offer)ask(d.offer)}
+  catch(x){m.textContent=x.code?x.message:"Not saved yet: can't reach the caption program. Press Enter to try again.";if(x.code===409&&lines[i].rev!==base.rev){base.rev=lines[i].rev;m.textContent+=' Now: "'+lines[i].text+'"'}}};
+ t.save=()=>saving||(saving=save().finally(()=>{saving=null}));t.oninput=fit;t.onblur=()=>{if(open===i)t.save()};
+ t.onkeydown=async k=>{if(k.key==="Enter"&&!k.shiftKey){k.preventDefault();t.save()}else if(k.key==="Escape"){t.onblur=null;close(true)}
+  else if(k.key==="ArrowUp"&&t.selectionEnd===0&&i>0){k.preventDefault();edit(i-1)}else if(k.key==="ArrowDown"&&t.selectionStart===t.value.length&&i<lines.length-1){k.preventDefault();edit(i+1,0)}}}
+async function saveNow(){const t=open!==null&&els[open].querySelector("textarea");if(t)await t.save()}
+async function close(release){const i=open;if(i===null)return;open=null;clearInterval(beat);draw(i);if(release)try{await call("/hold",{id:i,on:false,epoch})}catch(x){}if(follow)bottom()}
 function ask(o){offer=o;$("otext").textContent='Always change "'+o[0]+'" to "'+o[1]+'" from now on?';$("offer").hidden=false}
 $("ono").onclick=()=>{$("offer").hidden=true};$("oyes").onclick=async()=>{try{await call("/always",{wrong:offer[0],right:offer[1]});$("offer").hidden=true}catch(x){$("otext").textContent=x.message}};
 addEventListener("scroll",()=>{follow=innerHeight+scrollY>=document.body.scrollHeight-80;$("down").hidden=follow},{passive:true});$("down").onclick=()=>{follow=true;bottom()};
@@ -734,28 +750,79 @@ it its he she they we you his her their our your this these those there what how
 any each every enough just even also very""".split())
 
 
+def tidy(text):
+    """Clean up spacing but keep line breaks a person typed."""
+    return "\n".join(" ".join(ln.split()) for ln in str(text).split("\n")).strip()[:4000]
+
+
+# Typing goes straight into the caption text. This keeps it out of the words that
+# are still being written at the bottom, and reports every change.
+GUARD = r"""
+rename %(w)s %(w)s_inner
+proc %(w)s {cmd args} {
+  if {!$::cc_ours && ($cmd eq "insert" || $cmd eq "delete" || $cmd eq "replace")} {
+    set a [lindex $args 0]
+    if {[%(w)s_inner compare $a > live] || ($cmd ne "insert" && [%(w)s_inner compare $a >= live])} {
+      event generate %(w)s <<TooSoon>> -when tail
+      return
+    }
+    if {$cmd ne "insert" && [llength $args] > 1 && [%(w)s_inner compare [lindex $args 1] > live]} {
+      set args [lreplace $args 1 1 live]
+    }
+    event generate %(w)s <<Typed>> -when tail
+  }
+  return [uplevel 1 [linsert $args 0 %(w)s_inner $cmd]]
+}
+"""
+
+
 class CaptionText:
-    """Captions that flow as paragraphs and can be scrolled back while they run."""
+    """Captions that flow as paragraphs, glide upward, and can be edited while they run."""
     PARAGRAPH = 500       # start a new paragraph after about this many letters
     PAUSE = 5.0           # ...or after this many quiet seconds
-    KEEP = 400            # paragraphs kept for scrolling back
+    KEEP = 1500           # paragraphs kept for scrolling back
 
-    def __init__(self, tk, parent, pad=(18, 14)):
+    def __init__(self, tk, parent, pad=(18, 14), editable=False, margins=None, moved=None):
+        self.editable, self.pad = editable, pad
+        self.margins, self.moved = list(margins or (0.0, 0.0)), moved
         self.frame = tk.Frame(parent, bd=0)
-        self.text = tk.Text(self.frame, wrap="word", bd=0, width=1, height=1, padx=pad[0],
-                            pady=pad[1], highlightthickness=0, state="disabled", takefocus=0,
-                            cursor="arrow")
-        self.text.pack(side="left", fill="both", expand=True)
+        self.text = tk.Text(self.frame, wrap="word", bd=0, width=1, height=1, padx=0,
+                            pady=pad[1], highlightthickness=0, takefocus=0, undo=False,
+                            exportselection=False, cursor="xterm" if editable else "arrow",
+                            state="normal" if editable else "disabled")
+        self.grips = [self._grip(tk, side) for side in (0, 1)] if moved else []
         self.jump = tk.Button(self.frame, text="Jump to live", command=self.live_again,
-                              font=("Segoe UI", 14, "bold"), bg="#2563eb", fg="white",
-                              bd=0, padx=16, pady=8)
+                              font=("Segoe UI", 12, "bold"), bg="#2563eb", fg="white",
+                              bd=0, highlightthickness=0, padx=16, pady=8)
+        self.note = tk.Label(self.frame, bg="#2563eb", fg="white", padx=14, pady=7,
+                             font=("Segoe UI", 11, "bold"))
+        self.note_off = None
         for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<B1-Motion>"):
             self.text.bind(ev, lambda _e: self.text.after(30, self._scrolled), add="+")
+        self.frame.bind("<Configure>", lambda _e: self._margins())
+        self.frame.bind("<MouseWheel>", self._wheel)
         self.text.mark_set("live", "1.0")
-        self.text.mark_gravity("live", "left")
-        self.following = True
+        self.text.tag_configure("fixed", background="#2563eb", foreground="white")
+        self.text.tk.eval("set ::cc_ours 0")
+        if editable:
+            self.text.tk.eval(GUARD % {"w": self.text._w})
+        self.shown, self.px = [], 40
+        self.following, self.editing = True, False
         self.clear()
+        self._glide()
 
+    # writing without setting off the guard
+    def __enter__(self):
+        self.text.tk.eval("set ::cc_ours 1")
+        if not self.editable:
+            self.text.configure(state="normal")
+
+    def __exit__(self, *_a):
+        self.text.tk.eval("set ::cc_ours 0")
+        if not self.editable:
+            self.text.configure(state="disabled")
+
+    # scrolling --------------------------------------------------------
     def page(self, way):
         self.text.yview_scroll(way, "pages")
         self._scrolled()
@@ -775,106 +842,225 @@ class CaptionText:
         self._jump_button()
         self.text.see("end")
 
-    def clear(self):
-        self.text.configure(state="normal")
-        self.text.delete("1.0", "end")
-        self.text.mark_set("live", "1.0")
-        self.text.configure(state="disabled")
-        self.last, self.length, self.when, self.gap = "", 0, 0.0, None
-        self.live_again()
+    def _glide(self):
+        """Ease the text upward a few pixels at a time instead of jumping a whole line."""
+        wait = 40
+        t = self.text
+        if self.following and t.yview()[1] < 1.0:
+            h = t.winfo_height()
+            left = int(t.tk.call(t._w, "count", "-ypixels", f"@0,{h}", "end")) + self.px
+            step = max(1, min(left // 9 + 1, self.px))
+            spot = t.bbox("insert") if self.editing else None
+            if left > 3 * h and not self.editing:
+                t.see("end")                   # far behind: go straight there
+            elif not (self.editing and (spot is None or spot[1] < self.pad[1] + step)):
+                t.yview_scroll(step, "pixels")  # unless it would push the cursor off screen
+            wait = 16
+        t.after(wait, self._glide)
+
+    def say(self, words, ms=2500):
+        """A short note over the captions, for whoever is editing."""
+        self.note["text"] = words
+        self.note.place(relx=0.5, y=14, anchor="n")
+        if self.note_off:
+            self.note.after_cancel(self.note_off)
+        self.note_off = self.note.after(ms, self.note.place_forget)
+
+    # look -------------------------------------------------------------
+    def _grip(self, tk, side):
+        """A handle on the left (0) or right (1) margin, to drag it."""
+        g = tk.Frame(self.frame, width=16, cursor="sb_h_double_arrow")
+        g.line = tk.Frame(g, width=3, cursor="sb_h_double_arrow")
+        g.held = False
+
+        def look(on):
+            g.line.configure(bg="#3b82f6" if on else self.faint)
+            g.line.place(relx=0.5, rely=0.5, anchor="center", width=3,
+                         **(dict(relheight=1.0, height=0) if on else dict(relheight=0, height=70)))
+
+        def drag(e):
+            w = max(1, self.frame.winfo_width())
+            x = e.x_root - self.frame.winfo_rootx()
+            part = (x if side == 0 else w - x) / w
+            room = 1 - self.margins[1 - side] - 0.2     # leave at least a fifth for the words
+            self.margins[side] = round(max(0.0, min(room, part)), 4)
+            self._margins()
+
+        def hold(on):
+            g.held = on
+            look(on)
+            if not on:
+                self.moved()
+        for w in (g, g.line):
+            w.bind("<Enter>", lambda _e: look(True))
+            w.bind("<Leave>", lambda _e: look(g.held))
+            w.bind("<Button-1>", lambda _e: hold(True))
+            w.bind("<B1-Motion>", drag)
+            w.bind("<ButtonRelease-1>", lambda _e: hold(False))
+            w.bind("<MouseWheel>", self._wheel)
+        g.look = look
+        return g
+
+    def _wheel(self, e):
+        self.text.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        self._scrolled()
+
+    def set_margins(self, left, right):
+        self.margins = [left, right]
+        self._margins()
+
+    def _margins(self):
+        w = self.frame.winfo_width()
+        left = max(self.pad[0], int(self.margins[0] * w))
+        right = max(self.pad[0], int(self.margins[1] * w))
+        self.text.place(x=left, y=0, width=max(80, w - left - right), relheight=1.0)
+        for g, x in zip(self.grips, (left - 14, w - right + 14)):
+            g.place(x=x, y=0, anchor="n", relheight=1.0)
+        if self.following:
+            self.text.after_idle(lambda: self.text.see("end"))
 
     def style(self, size, theme, font="Segoe UI", weight="Thin"):
         bg, fg = THEMES[theme]
+        self.px = int(size * 1.33)
         self.text.configure(bg=bg, fg=fg, font=caption_font(font, weight, size),
+                            insertbackground=fg, insertwidth=max(2, size // 12),
                             selectbackground="#2563eb", selectforeground="white",
+                            inactiveselectbackground="#2563eb",
                             spacing2=size // 3, spacing3=size)
+        self.text.tag_configure("unseen", foreground=bg)
         self.frame.configure(bg=bg)
+        self.faint = "#4a4d52" if theme.endswith("dark") else "#c9c2b2"
+        for g in self.grips:
+            g.configure(bg=bg)
+            g.look(False)
+        self._margins()
         if self.following:
             self.text.see("end")
 
-    def show(self, kind, text, line=None):
-        """Draw a phrase. Returns (gap, text) as drawn."""
+    # text -------------------------------------------------------------
+    def clear(self):
+        with self:
+            self.text.delete("1.0", "end")
+            self.text.mark_set("live", "1.0")
+        self.shown = []
+        self.length, self.when, self.gap = 0, 0.0, None
+        self.live_again()
+
+    def show(self, kind, text, line=None, typed=None):
+        """Draw a phrase at the bottom. Returns (gap, text) as drawn.
+
+        typed is how many letters are visible so far. The rest of the word is there but
+        invisible, so a word never starts on one line and then hops to the next.
+        """
         t = self.text
+        before = t.get("live linestart", "live").rstrip()[-1:]
+        first = t.compare("live", "==", "1.0")
+        done = before in (".", "?", "!", "")
         if text and self.gap is None:          # decide once per phrase how it joins on
-            done = self.last[-1:] in (".", "?", "!")
-            if not self.last:
+            if first or t.get("live-1c") == "\n":
                 self.gap = ""
             elif done and (self.length > self.PARAGRAPH
                            or time.monotonic() - self.when > self.PAUSE):
                 self.gap, self.length = "\n", 0
             else:
-                self.gap = " "
-        if text and self.last and self.last[-1:] not in (".", "?", "!"):
-            first = text.split(" ", 1)[0]      # the same sentence is carrying on
-            if first.istitle() and first.lower() in SMALL:
+                self.gap = "" if t.get("live-1c").isspace() else " "
+        if text and not done and not first:
+            word = text.split(" ", 1)[0]       # the same sentence is carrying on
+            if word.istitle() and word.lower() in SMALL:
                 text = text[0].lower() + text[1:]
         gap = self.gap or ""
-        t.configure(state="normal")
-        t.delete("live", "end")
-        if text:
-            t.insert("end", gap + text)
-            if line is not None:
-                t.tag_add(f"line{line}", f"end-1c-{len(text)}c", "end-1c")
-        if kind == "final":
-            if text:
-                t.mark_set("live", "end-1c")
-                self.last, self.when = text, time.monotonic()
-                self.length += len(text)
-            self.gap = None
-            extra = int(t.index("end-1c").split(".")[0]) - self.KEEP
-            if extra > 0 and self.following:
-                t.delete("1.0", f"{extra + 1}.0")
-        t.configure(state="disabled")
-        if self.following:
-            t.see("end")
+        new, old = (gap + text if text else ""), t.get("live", "end-1c")
+        same = len(os.path.commonprefix([new, old]))
+        caret = t.index("insert")
+        with self:
+            t.mark_gravity("live", "left")
+            if len(old) > same:
+                t.delete(f"live+{same}c", "end-1c")
+            if len(new) > same:
+                t.insert("end-1c", new[same:])
+            t.tag_remove("unseen", "live", "end")
+            if text and typed is not None and typed < len(text):
+                t.tag_add("unseen", f"live+{len(gap) + typed}c", "end-1c")
+            if t.compare(caret, "<=", "live"):
+                t.mark_set("insert", caret)    # the typing cursor stays put
+            if kind == "final":
+                if text:
+                    if line is not None:
+                        name = f"s{line}"
+                        t.mark_set(name, f"live+{len(gap)}c")
+                        t.mark_gravity(name, "left")
+                        self.shown.append(line)
+                    t.mark_set("live", "end-1c")
+                    self.when = time.monotonic()
+                    self.length += len(text)
+                self.gap = None
+                extra = int(t.index("end-1c").split(".")[0]) - self.KEEP
+                if extra > 0 and self.following and not self.editing:
+                    cut = f"{extra + 1}.0"
+                    self.shown = [i for i in self.shown if t.compare(f"s{i}", ">=", cut)]
+                    t.delete("1.0", cut)
+            t.mark_gravity("live", "right")    # typing at the very end goes before it
         return gap, text
 
-    def line_at(self, event):
-        """Which finished line was clicked, or None."""
-        for tag in self.text.tag_names(f"@{event.x},{event.y}"):
-            if tag.startswith("line"):
-                return int(tag[4:])
-        return None
+    def _span(self, at):
+        """Start and end of the line at position `at` in self.shown."""
+        i = self.shown[at]
+        return f"s{i}", f"s{self.shown[at + 1]}" if at + 1 < len(self.shown) else "live"
 
-    def fix(self, line, text):
-        """Put a person's correction on screen, marked for a moment."""
-        t, tag = self.text, f"line{line}"
-        where = t.tag_ranges(tag)
-        if not where:                          # cleared or scrolled off long ago
+    def line_here(self):
+        """The line the typing cursor is in, or None."""
+        lo, hi = 0, len(self.shown)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.text.compare(f"s{self.shown[mid]}", "<=", "insert"):
+                lo = mid + 1
+            else:
+                hi = mid
+        return self.shown[lo - 1] if lo else None
+
+    def read(self):
+        """Every line as it is on screen now: {number: text}."""
+        return {i: tidy(self.text.get(*self._span(n))) for n, i in enumerate(self.shown)}
+
+    def fix(self, line, text, light=True):
+        """Put a correction from somewhere else on screen, lighting up what changed."""
+        if line not in self.shown:             # cleared or scrolled off long ago
             return
-        start = t.index(where[0])
-        a, b = t.get(*where[:2]).split(), text.split()
-        last = t.compare(where[1], "==", "live")
-        t.configure(state="normal")
-        t.delete(where[0], where[1])
-        t.insert(start, text or "\u200b", tag)
-        for op, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, False).get_opcodes():
-            if op in ("replace", "insert"):    # light up only the words that changed
-                at = len(" ".join(b[:j1])) + (1 if j1 else 0)
-                t.tag_add("fixed", f"{start}+{at}c", f"{start}+{at + len(' '.join(b[j1:j2]))}c")
-        if last:                               # live words go after the corrected line
-            t.mark_set("live", t.tag_ranges(tag)[1])
-            self.last = text or self.last
-        t.configure(state="disabled")
-        t.tag_configure("fixed", background="#2563eb", foreground="white")
+        t = self.text
+        start, end = self._span(self.shown.index(line))
+        raw = t.get(start, end)
+        old = raw.rstrip()
+        at = t.index(start)
+        with self:
+            t.delete(at, f"{at}+{len(old)}c")
+            t.insert(at, text)
+        a, b = re.findall(r"\S+", old), list(re.finditer(r"\S+", text))
+        words = [m[0] for m in b]
+        for op, _i, _j, j1, j2 in difflib.SequenceMatcher(None, a, words, False).get_opcodes():
+            if light and op in ("replace", "insert"):
+                t.tag_add("fixed", f"{at}+{b[j1].start()}c", f"{at}+{b[j2 - 1].end()}c")
         t.after(2500, lambda: t.tag_remove("fixed", "1.0", "end"))
-        if self.following:
-            t.see("end")
 
 
 class App:
     """One window: the captions, with every control in the sidebar."""
-    SIDE, KEY = "#1f2937", "#374151"
+    BG, KEY, HOVER = "#17191d", "#2a2e35", "#3a404a"
+    INK, DIM, BLUE = "#eceef1", "#a0a7b1", "#2563eb"
+    GREEN, RED = "#15803d", "#b91c1c"
+    W = 340
 
     def __init__(self, tk, ttk, filedialog, messagebox):
-        self.tk, self.ttk = tk, ttk
-        self.filedialog, self.messagebox = filedialog, messagebox
+        self.tk, self.messagebox = tk, messagebox
         self.events = queue.Queue()
         self.engine = self.worker = self.transcript = self.wav = None
+        self.engines = {}
         self.again = self.updated = False
-        self.alert = self.share = self.editing = None
+        self.why = ""
+        self.alert = self.share = self.later = None
         self.doc = Doc(lambda line: self.events.put(("fixed", line)))
         self.me = ("Church PC", "here")
+        self.typed, self.before, self.undos, self.offers = 0.0, {}, [], []
+        self.pace, self.out, self.next, self.slow = [], 0.0, 0.0, 0.0
         try:
             self.cfg = json.loads(SETTINGS.read_text())
         except (OSError, ValueError):
@@ -889,30 +1075,44 @@ class App:
         r.minsize(640, 400)
         r.protocol("WM_DELETE_WINDOW", self.quit)
         self.size = tk.IntVar(value=self.cfg.get("size", 48))
-        self.live = tk.BooleanVar(value=self.cfg.get("live", True))
+        self.live = bool(self.cfg.get("live", True))
+        self.input = tk.StringVar(value=self.cfg.get("input", ""))
         self.theme = pick("theme", THEMES, "soft dark")
         self.font = pick("font", FONTS, FONTS[0])
         self.weight = pick("weight", WEIGHTS, "Thin")
+        self.channel = pick("channel", ("Both", "Left", "Right"), "Both")
+        self.model = pick("model", ("Parakeet", "Whisper"), "Parakeet")
         self.place()
 
-        self.build_side(r, pick("channel", ("Both", "Left", "Right"), "Both"))
-        self.caps = CaptionText(tk, r, (48, 32))
+        self.build_side(r)
+        m = self.cfg.get("margins")
+        ok = isinstance(m, list) and len(m) == 2 and all(
+            isinstance(x, (int, float)) and 0 <= x <= 0.8 for x in m) and sum(m) <= 0.81
+        self.caps = CaptionText(tk, r, (30, 32), editable=True, moved=self.save,
+                                margins=m if ok else (0.15, 0.15))
         self.caps.frame.pack(side="left", fill="both", expand=True)
+        self.build_offer(r)
         self.tab = tk.Button(r, text="\u2630", font=("Segoe UI", 16), bd=0, width=3,
                              highlightthickness=0, takefocus=0,
                              command=lambda: self.sidebar(True))
+        t = self.caps.text
+        t.bind("<<Typed>>", self.on_typed)
+        t.bind("<<TooSoon>>", lambda _e: self.caps.say(
+            "Those words are still being written. Give them a few seconds."))
+        t.bind("<Button-1>", lambda _e: self.touch(), add="+")
+        t.bind("<Key>", lambda _e: self.touch(), add="+")
+        t.bind("<Control-z>", self.undo)
+        t.bind("<Escape>", lambda _e: self.done_editing())
         r.bind("<F11>", lambda _e: r.attributes("-fullscreen", not r.attributes("-fullscreen")))
         r.bind("<Escape>", lambda _e: r.attributes("-fullscreen", False))
-        r.bind("<Prior>", lambda _e: self.caps.page(-1))
-        r.bind("<Next>", lambda _e: self.caps.page(1))
-        self.caps.text.bind("<Double-Button-1>", self.edit_line)
-        self.build_editor(r)
+        for key, way in (("<Prior>", -1), ("<Next>", 1)):
+            r.bind(key, lambda e, way=way: e.widget is not t and self.caps.page(way))
         self.sidebar(True)
         self.style()
         self.inputs()
         if self.cfg.get("share"):
             self.sharing(True)
-        threading.Thread(target=self.load, daemon=True).start()
+        self.load(self.model)
         self.look()
         r.after(50, self.poll)
 
@@ -932,194 +1132,290 @@ class App:
             r.update_idletasks()
             r.state("zoomed")
 
-    def build_side(self, r, channel):
-        tk, ttk = self.tk, self.ttk
-        self.side = tk.Frame(r, bg=self.SIDE, width=320)
+    # sidebar ----------------------------------------------------------
+    def key(self, parent, text, cmd, bg=None, fg=None, size=10, bold=False, **pack):
+        """A flat button that lights up under the mouse."""
+        bg = bg or self.KEY
+        b = self.tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg or self.INK, bd=0,
+                           highlightthickness=0, relief="flat", takefocus=0, cursor="hand2",
+                           activebackground=self.HOVER, activeforeground="white",
+                           disabledforeground="#7d8590", padx=8, pady=6,
+                           font=("Segoe UI", size, "bold" if bold else "normal"))
+        if "column" in pack:
+            b.grid(row=0, sticky="nsew", **pack)
+        else:
+            b.pack(**(pack or dict(fill="x")))
+        b.base = bg
+        b.bind("<Enter>", lambda _e: b["state"] != "disabled" and b.base == self.KEY
+               and b.configure(bg=self.HOVER))
+        b.bind("<Leave>", lambda _e: b.configure(bg=b.base))
+        return b
+
+    def paint(self, b, bg, fg=None):
+        b.base = bg
+        b.configure(bg=bg, fg=fg or self.INK)
+
+    def choices(self, parent, names, cmd):
+        """Buttons joined in a strip, where one is picked."""
+        f = self.tk.Frame(parent, bg=self.KEY)
+        f.pack(fill="x")
+        out = {}
+        for i, n in enumerate(names):
+            f.columnconfigure(i, weight=1, uniform="x")
+            out[n] = self.key(f, n, lambda n=n: cmd(n), column=i)
+        return out
+
+    def switch(self, parent, text, get, flip):
+        """An on/off switch with its label."""
+        f = self.tk.Frame(parent, bg=self.BG, cursor="hand2")
+        f.pack(fill="x", pady=5)
+        self.tk.Label(f, text=text, bg=self.BG, fg=self.INK, anchor="w",
+                      font=("Segoe UI", 10)).pack(side="left")
+        c = self.tk.Canvas(f, width=40, height=20, bg=self.KEY, highlightthickness=0)
+        c.pack(side="right")
+        knob = c.create_rectangle(3, 3, 17, 17, fill=self.INK, width=0)
+
+        def draw():
+            on = get()
+            c.configure(bg=self.BLUE if on else "#4b5563")
+            c.coords(knob, *((23, 3, 37, 17) if on else (3, 3, 17, 17)))
+        for w in (f, c, *f.winfo_children()):
+            w.bind("<Button-1>", lambda _e: (flip(), draw()))
+        draw()
+        return draw
+
+    def menu(self, parent, var=None, fill=None):
+        """A drop-down list. fill() is called each time it opens."""
+        m = self.tk.Menubutton(parent, textvariable=var, anchor="w", bg=self.KEY, fg=self.INK,
+                               bd=0, highlightthickness=0, relief="flat", padx=10, pady=6,
+                               activebackground=self.HOVER, activeforeground="white",
+                               cursor="hand2", font=("Segoe UI", 10))
+        arrow = self.tk.Label(m, text="\u25be", bg=self.KEY, fg=self.DIM)
+        arrow.place(relx=1.0, rely=0.5, x=-8, anchor="e")
+        arrow.bind("<Button-1>", lambda _e: m.event_generate("<Button-1>"))
+        m.list = self.tk.Menu(m, tearoff=0, bg=self.KEY, fg=self.INK, bd=0,
+                              activebackground=self.BLUE, activeforeground="white",
+                              font=("Segoe UI", 10), postcommand=fill)
+        m["menu"] = m.list
+        return m
+
+    def build_side(self, r):
+        tk = self.tk
+        self.side = tk.Frame(r, bg=self.BG, width=self.W)
         self.side.pack_propagate(False)
-        # A canvas, so the sidebar can be wheel-scrolled on a small screen.
-        can = tk.Canvas(self.side, bg=self.SIDE, highlightthickness=0, width=320)
+        # Bottom row stays put; the rest can be wheel-scrolled on a small screen.
+        foot = tk.Frame(self.side, bg=self.BG, padx=20, pady=12)
+        foot.pack(side="bottom", fill="x")
+        self.key(foot, "Transcripts", self.open_folder, side="left", fill="x", expand=True,
+                 padx=(0, 4))
+        self.key(foot, "Clear screen", self.clear, side="left", fill="x", expand=True,
+                 padx=(4, 0))
+        can = tk.Canvas(self.side, bg=self.BG, highlightthickness=0, width=self.W)
         can.pack(fill="both", expand=True)
-        s = tk.Frame(can, bg=self.SIDE, padx=16, pady=10)
-        can.create_window(0, 0, window=s, anchor="nw", width=320)
+        s = tk.Frame(can, bg=self.BG, padx=20, pady=10)
+        can.create_window(0, 0, window=s, anchor="nw", width=self.W)
         s.bind("<Configure>", lambda _e: can.configure(scrollregion=can.bbox("all")))
 
         def wheel(e):
             if can.yview() != (0.0, 1.0):
                 can.yview_scroll(-1 if e.delta > 0 else 1, "units")
 
-        def label(text):
-            tk.Label(s, text=text, bg=self.SIDE, fg="#cbd5e1", anchor="w",
-                     font=("Segoe UI", 10)).pack(fill="x", pady=(9, 2))
+        def section(text):
+            tk.Frame(s, bg="#2a2e35", height=1).pack(fill="x", pady=(13, 9))
+            tk.Label(s, text=text, bg=self.BG, fg="white", anchor="w",
+                     font=("Segoe UI", 11, "bold")).pack(fill="x", pady=(0, 5))
 
-        def row():
-            f = tk.Frame(s, bg=self.SIDE)
-            f.pack(fill="x")
-            return f
+        def gap(n=6):
+            tk.Frame(s, bg=self.BG, height=n).pack()
 
-        def button(parent, text, cmd, bg=self.KEY, fg="white", share=False, pady=5):
-            b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, bd=0, pady=pady,
-                          activebackground="#4b5563", activeforeground="white", takefocus=0,
-                          disabledforeground="#9ca3af", font=("Segoe UI", 11, "bold"))
-            b.pack(**(dict(side="left", fill="x", expand=True, padx=1) if share
-                      else dict(fill="x", pady=2)))
-            return b
+        head = tk.Frame(s, bg=self.BG)
+        head.pack(fill="x", pady=(0, 8))
+        tk.Label(head, text="Church Captions", bg=self.BG, fg="white",
+                 font=("Segoe UI", 14, "bold")).pack(side="left")
+        self.key(head, "\u2715", lambda: self.sidebar(False), self.BG, self.DIM, side="right")
 
-        button(s, "Close sidebar  \u00bb", lambda: self.sidebar(False))
-        self.notice = tk.Frame(s, bg="#2563eb", padx=10, pady=8)
-        self.news = tk.Label(self.notice, bg="#2563eb", fg="white", anchor="w",
-                             font=("Segoe UI", 11, "bold"))
-        self.news.pack(fill="x", pady=(0, 6))
-        n = tk.Frame(self.notice, bg="#2563eb")
+        self.notice = tk.Frame(s, bg=self.BLUE, padx=12, pady=10)
+        self.news = tk.Label(self.notice, bg=self.BLUE, fg="white", anchor="w",
+                             font=("Segoe UI", 10, "bold"))
+        self.news.pack(fill="x", pady=(0, 8))
+        n = tk.Frame(self.notice, bg=self.BLUE)
         n.pack(fill="x")
-        self.up = button(n, "Update now", self.update, "white", "#1d4ed8", True)
-        button(n, "Later", self.dismiss, "#1d4ed8", "white", True)
+        both = dict(side="left", fill="x", expand=True)
+        self.up = self.key(n, "Update now", self.update, "white", "#1d4ed8", bold=True, **both)
+        self.key(n, "Later", self.dismiss, "#1d4ed8", "white", **both)
 
-        self.go = button(s, "Start captions", self.toggle, "#15803d", pady=9)
-        self.go["state"] = "disabled"
-        self.status = tk.Label(s, text="Loading Parakeet...", bg=self.SIDE, fg="white",
-                               anchor="w", justify="left", wraplength=284,
-                               font=("Segoe UI", 10))
-        self.status.pack(fill="x", pady=(2, 4))
+        self.go = self.key(s, "Start captions", self.toggle, self.GREEN, "white", 13, True)
+        self.go.configure(state="disabled", pady=10)
+        self.status = tk.Label(s, bg=self.BG, fg=self.DIM, anchor="w", justify="left",
+                               wraplength=self.W - 44, font=("Segoe UI", 10))
+        self.status.pack(fill="x", pady=(7, 0))
 
-        label("Sound input and level")
-        self.input = ttk.Combobox(s, state="readonly", postcommand=self.inputs)
-        self.input.pack(fill="x")
-        self.meter = tk.Canvas(s, width=288, height=12, bg="#111827", highlightthickness=0)
-        self.meter.pack(fill="x", pady=6)
-        self.bar = self.meter.create_rectangle(0, 0, 0, 12, fill="#3c3", width=0)
-        f = row()
-        self.channel_b = {c: button(f, c, lambda c=c: self.set_channel(c), share=True)
-                          for c in ("Both", "Left", "Right")}
-        self.channel = channel
+        section("Sound")
+        self.input_m = self.menu(s, self.input, self.inputs)
+        self.input_m.pack(fill="x")
+        self.meter = tk.Canvas(s, height=6, width=self.W - 40, bg=self.KEY, highlightthickness=0)
+        self.meter.pack(fill="x", pady=8)
+        self.bar = self.meter.create_rectangle(0, 0, 0, 6, fill="#22c55e", width=0)
+        self.channel_b = self.choices(s, ("Both", "Left", "Right"), self.set_channel)
 
-        label("Text size")
-        f = row()
-        button(f, "A \u2212", lambda: self.resize(-1), share=True)
-        tk.Label(f, textvariable=self.size, bg=self.SIDE, fg="white", width=5,
-                 font=("Segoe UI", 12, "bold")).pack(side="left")
-        button(f, "A +", lambda: self.resize(1), share=True)
-        label("Colors")
-        f = row()
-        for name in THEMES:
-            button(f, "Soft" if name.startswith("soft") else "Bright",
-                   lambda n=name: self.set_look(theme=n), *THEMES[name], share=True)
-        label("Letters")
-        f = row()
-        self.weight_b = {w: button(f, w, lambda w=w: self.set_look(weight=w), share=True)
-                         for w in WEIGHTS}
-        self.font_b = button(s, "", lambda: self.set_look(
-            font=FONTS[(FONTS.index(self.font) + 1) % len(FONTS)]))
-        label("More")
-        tk.Checkbutton(s, text="Show words as they are spoken", variable=self.live,
-                       command=self.set_live, bg=self.SIDE, fg="white", selectcolor="#111827",
-                       activebackground=self.SIDE, activeforeground="white", anchor="w",
-                       font=("Segoe UI", 10), bd=0, highlightthickness=0).pack(fill="x")
-        f = row()
-        button(f, "Clear screen", self.clear, share=True)
-        button(f, "Transcripts", self.open_folder, share=True)
-        self.share_b = button(s, "Edit from another computer", self.flip_share)
-        self.share_t = tk.Label(s, bg="#111827", fg="white", justify="left", anchor="w",
-                                wraplength=270, padx=8, pady=6, font=("Segoe UI", 11, "bold"))
-        self.test = button(s, "Test with a recording...", self.test_file)
-        self.test["state"] = "disabled"
+        section("Text")
+        f = tk.Frame(s, bg=self.KEY)
+        f.pack(fill="x")
+        for i in range(3):
+            f.columnconfigure(i, weight=1, uniform="x")
+        for i, (word, way, size) in enumerate((("A", -1, 10), (None, 0, 0), ("A", 1, 16))):
+            if word:
+                b = self.key(f, word, lambda way=way: self.resize(way), size=size, bold=True,
+                             column=i)
+                b.configure(pady=2)
+            else:
+                b = tk.Label(f, textvariable=self.size, bg=self.KEY, fg=self.INK,
+                             font=("Segoe UI", 12, "bold"))
+                b.grid(row=0, column=i, sticky="nsew")
+        gap()
+        self.font_v = tk.StringVar(value=self.font)
+        m = self.menu(s, self.font_v)
+        for name in FONTS:
+            m.list.add_command(label=name, command=lambda n=name: self.set_look(font=n))
+        m.pack(fill="x")
+        gap()
+        self.weight_b = self.choices(s, WEIGHTS, lambda w: self.set_look(weight=w))
+        gap(8)
+        f = tk.Frame(s, bg=self.BG)
+        f.pack(fill="x")
+        self.swatch = {}
+        for i, (name, (bg, fg)) in enumerate(THEMES.items()):
+            f.columnconfigure(i, weight=1, uniform="x")
+            edge = self.swatch[name] = tk.Frame(f, padx=2, pady=2)
+            edge.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 3, 0 if i == 3 else 3))
+            self.key(edge, "Aa", lambda n=name: self.set_look(theme=n), bg, fg, 13)
+        gap(8)
+        self.choices(s, ("Narrow", "Medium", "Wide"), self.set_column)
+        tk.Label(s, text="Or drag the lines beside the text.", bg=self.BG, fg=self.DIM,
+                 anchor="w", font=("Segoe UI", 9)).pack(fill="x", pady=(3, 0))
+        gap(2)
+        self.switch(s, "Show words as they are spoken", lambda: self.live, self.set_live)
+
+        section("Speech model")
+        self.model_b = self.choices(s, ("Parakeet", "Whisper"), self.set_model)
+        self.get_b = self.key(s, "Install Whisper...", self.get_whisper, pady=(6, 0), fill="x")
+        self.get_b.pack_forget()
+        self.model_t = tk.Label(s, bg=self.BG, fg="#fca5a5", anchor="w", justify="left",
+                                wraplength=self.W - 44, font=("Segoe UI", 10))
+
+        section("Editing")
+        tk.Label(s, text="Click anywhere in the captions and type.", bg=self.BG, fg=self.DIM,
+                 anchor="w", font=("Segoe UI", 10)).pack(fill="x")
+        self.share_d = self.switch(s, "Edit from another computer", lambda: bool(self.share),
+                                   self.flip_share)
+        self.share_t = tk.Label(s, bg=self.KEY, fg="white", justify="left", anchor="w",
+                                padx=10, pady=8, font=("Segoe UI", 11, "bold"))
 
         def bind(w):
-            if w is not self.input:
-                w.bind("<MouseWheel>", wheel)
+            w.bind("<MouseWheel>", wheel)
             for child in w.winfo_children():
                 bind(child)
         bind(self.side)
 
+    def say(self, text):
+        self.status["text"] = text
+
     # editing ----------------------------------------------------------
-    def build_editor(self, r):
-        """The box at the bottom for fixing a line on this computer."""
-        tk = self.tk
-        e = self.editor = tk.Frame(r, bg=self.SIDE, padx=14, pady=10)
-        self.edit_note = tk.Label(e, bg=self.SIDE, fg="#cbd5e1", anchor="w",
-                                  font=("Segoe UI", 10))
-        self.edit_note.pack(fill="x")
-        self.edit_box = tk.Text(e, height=3, wrap="word", font=("Segoe UI", 15), undo=True,
-                                bg="white", fg="black", insertbackground="black")
-        self.edit_box.pack(fill="x", pady=6)
-        self.edit_row = tk.Frame(e, bg=self.SIDE)
-        self.edit_row.pack(anchor="w")
+    def touch(self):
+        """Someone is working in the text: keep their place until they stop."""
+        self.typed = time.monotonic()
+        self.caps.editing = True
 
-        def button(text, cmd, bg):
-            b = tk.Button(self.edit_row, text=text, command=cmd, bg=bg, fg="white", bd=0,
-                          padx=14, pady=5, font=("Segoe UI", 11, "bold"))
-            b.pack(side="left", padx=(0, 8))
-            return b
-        self.save_b = button("Save", self.edit_save, "#1d4ed8")
-        self.cancel_b = button("Cancel", self.edit_close, self.KEY)
+    def on_typed(self, _e=None):
+        self.touch()
+        i = self.caps.line_here()
+        if i is not None and i not in self.before:
+            problem = self.doc.hold(i, self.me)
+            if problem:
+                self.caps.fix(i, self.doc.lines[i]["text"], False)
+                self.caps.say(problem)
+                return
+        if self.later:
+            self.root.after_cancel(self.later)
+        self.later = self.root.after(350, self.sync)
 
-        def key(fn):
-            return lambda _e: (fn(), "break")[1]
-        self.edit_box.bind("<Return>", key(self.edit_save))
-        self.edit_box.bind("<Escape>", key(self.edit_close))
+    def sync(self, undo=True):
+        """Share and save what was typed."""
+        if self.later:
+            self.root.after_cancel(self.later)
+            self.later = None
+        batch = []
+        for i, text in self.caps.read().items():
+            old = self.doc.lines[i]["text"]
+            if text == old:
+                continue
+            problem = self.doc.put(i, text, self.me)
+            if problem:
+                self.caps.fix(i, old, False)
+                self.caps.say(problem)
+                continue
+            self.doc.hold(i, self.me)
+            self.before.setdefault(i, old)
+            batch.append((i, old))
+        if batch:
+            if undo:
+                self.undos = [*self.undos, batch][-200:]
+            self.rewrite()
 
-    def edit_line(self, event):
-        i = self.caps.line_at(event)
-        if i is None:
-            return None
-        self.edit_close()
-        problem = self.doc.hold(i, self.me)
-        if problem:
-            self.status["text"] = problem
-            return "break"
-        line = self.doc.lines[i]
-        self.editing = (i, line["rev"])
-        self.edit_note["text"] = "Fix this line, then press Enter. Esc cancels."
-        self.edit_box.delete("1.0", "end")
-        self.edit_box.insert("1.0", line["text"])
-        self.save_b.configure(text="Save", command=self.edit_save)
-        self.cancel_b["text"] = "Cancel"
-        self.edit_box.pack(fill="x", pady=6, before=self.edit_row)
-        self.editor.pack(side="bottom", fill="x", before=self.caps.frame)
-        self.edit_box.focus_set()
-        self.keep_hold(self.editing)
+    def undo(self, _e=None):
+        self.sync()
+        self.touch()
+        if self.undos:
+            for i, old in self.undos.pop():
+                if not self.doc.put(i, old, self.me):
+                    self.caps.fix(i, old, False)
+            self.rewrite()
         return "break"
 
-    def keep_hold(self, which):
-        if self.editing == which and which:
-            self.doc.hold(which[0], self.me)
-            self.root.after(8000, lambda: self.keep_hold(which))
+    def done_editing(self):
+        """Let go of the lines, and offer to remember one-word corrections."""
+        self.sync()
+        self.caps.editing = False
+        if self.root.focus_get() is self.caps.text:
+            self.root.focus_set()
+        for i, old in self.before.items():
+            self.doc.hold(i, self.me, False)
+            offer = one_change(old, self.doc.lines[i]["text"])
+            if offer:
+                self.offers.append(offer)
+        self.before = {}
+        self.next_offer()
+        return "break"
 
-    def edit_save(self):
-        if not self.editing:
-            return
-        i, rev = self.editing
-        problem, offer = self.doc.edit(i, self.edit_box.get("1.0", "end"), rev, self.me)
-        if problem:
-            line = self.doc.lines[i] if i < len(self.doc.lines) else None
-            if line:
-                self.editing = (i, line["rev"])
-                problem += f'  Now: "{line["text"]}"'
-            self.edit_note["text"] = problem
-            return
-        self.editing = None
-        if not offer:
-            self.edit_close()
-            return
-        wrong, right = offer
-        self.edit_note["text"] = f'Saved. Always change "{wrong}" to "{right}" from now on?'
-        self.edit_box.pack_forget()
-        self.save_b.configure(text="Always fix it", command=lambda: self.always(wrong, right))
-        self.cancel_b["text"] = "No, just this once"
+    def build_offer(self, r):
+        e = self.offer_f = self.tk.Frame(r, bg=self.BG, padx=20, pady=10)
+        self.offer_t = self.tk.Label(e, bg=self.BG, fg=self.INK, font=("Segoe UI", 11))
+        self.offer_t.pack(side="left", padx=(0, 14))
+        self.key(e, "Always fix it", lambda: self.answer(True), self.BLUE, "white", bold=True,
+                 side="left", padx=(0, 6))
+        self.key(e, "Just this once", lambda: self.answer(False), side="left")
+        self.offer_now, self.offer_off = None, None
 
-    def always(self, wrong, right):
-        if add_fix(wrong, right):
+    def next_offer(self):
+        if self.offer_now or not self.offers:
+            return
+        self.offer_now = self.offers.pop(0)
+        wrong, right = self.offer_now
+        self.offer_t["text"] = f'Always change "{wrong}" to "{right}" from now on?'
+        self.offer_f.pack(side="bottom", fill="x", before=self.caps.frame)
+        self.offer_off = self.root.after(15000, lambda: self.answer(False))
+
+    def answer(self, yes):
+        self.root.after_cancel(self.offer_off)
+        if yes and add_fix(*self.offer_now):
             self.reload_fixes()
-        self.edit_close()
+        self.offer_now = None
+        self.offer_f.pack_forget()
+        self.next_offer()
 
     def reload_fixes(self):
-        if self.engine:
-            self.engine.fixes = load_fixes()
-
-    def edit_close(self):
-        if self.editing:
-            self.doc.hold(self.editing[0], self.me, False)
-            self.editing = None
-        self.editor.pack_forget()
+        for e in self.engines.values():
+            e.fixes = load_fixes()
 
     def flip_share(self):
         self.sharing(not self.share)
@@ -1133,17 +1429,16 @@ class App:
             try:
                 self.share = Share(self.doc, pin, self.reload_fixes)
             except OSError as e:
-                self.status["text"] = f"Couldn't turn on editing: {e}"
+                self.say(f"Couldn't turn on editing: {e}")
                 return
-            self.share_t["text"] = f"On the other computer, open\n{Share.address()}\nPIN: {pin}"
-            self.share_t.pack(fill="x", pady=2, after=self.share_b)
-            self.share_b.configure(text="Stop editing from others", bg="#2563eb")
+            self.share_t["text"] = f"Open {Share.address()}\nPIN {pin}"
+            self.share_t.pack(fill="x", pady=(4, 0))
         else:
             self.share.close()
             self.share = None
             self.cfg["pin"] = ""               # a new PIN next time
             self.share_t.pack_forget()
-            self.share_b.configure(text="Edit from another computer", bg=self.KEY)
+        self.share_d()
 
     def sidebar(self, show):
         if show:
@@ -1166,10 +1461,14 @@ class App:
     def style(self):
         self.caps.style(self.size.get(), self.theme, self.font, self.weight)
         self.root.configure(bg=THEMES[self.theme][0])
-        self.font_b["text"] = f"Font: {self.font}"
-        for group, on in ((self.weight_b, self.weight), (self.channel_b, self.channel)):
+        self.font_v.set(self.font)
+        for group, on in ((self.weight_b, self.weight), (self.channel_b, self.channel),
+                          (self.model_b, self.model)):
             for name, b in group.items():
-                b["bg"] = "#2563eb" if name == on else self.KEY
+                self.paint(b, self.BLUE if name == on else self.KEY,
+                           "white" if name == on else self.INK)
+        for name, edge in self.swatch.items():
+            edge["bg"] = "#60a5fa" if name == self.theme else self.BG
         self.flag(self.alert)
         dark_title(self.root, self.theme in ("soft dark", "dark"))
 
@@ -1178,6 +1477,11 @@ class App:
         step = 2 if now + way <= 40 else 5     # finer steps for small text
         self.size.set(max(12, min(140, now + way * step)))
         self.style()
+        self.save()
+
+    def set_column(self, name):
+        side = dict(Narrow=0.28, Medium=0.15, Wide=0.02)[name]
+        self.caps.set_margins(side, side)
         self.save()
 
     def set_look(self, **look):
@@ -1198,9 +1502,10 @@ class App:
         elif full:                            # remember which screen it fills
             window = f"1100x700{self.root.winfo_rootx() + 60:+d}{self.root.winfo_rooty() + 40:+d}"
         self.cfg = dict(input=self.input.get(), channel=self.channel, size=self.size.get(),
-                        live=self.live.get(), theme=self.theme, font=self.font,
+                        live=self.live, theme=self.theme, font=self.font,
                         weight=self.weight, window=window, full=full,
-                        share=bool(self.share), pin=self.share.pin if self.share else "")
+                        margins=self.caps.margins,
+                        model=self.model, share=bool(self.share), pin=self.share.pin if self.share else "")
         try:
             SETTINGS.write_text(json.dumps(self.cfg))
         except OSError:
@@ -1227,10 +1532,10 @@ class App:
 
     def update(self):
         if self.worker:
-            self.status["text"] = "Stop the captions before updating."
+            self.say("Stop the captions before updating.")
             return
-        self.up["state"] = self.go["state"] = self.test["state"] = "disabled"
-        self.status["text"] = "Updating..."
+        self.up["state"] = self.go["state"] = "disabled"
+        self.say("Updating...")
 
         def work():
             try:
@@ -1240,35 +1545,126 @@ class App:
                 self.events.put(("updated", (False, f"Couldn't update: {e}")))
         threading.Thread(target=work, daemon=True).start()
 
-    # setup ------------------------------------------------------------
-    def load(self):
-        try:
-            self.engine = Engine(lambda k, t: self.events.put((k, t)))
-            self.events.put(("ready", None))
-        except Exception as e:
-            self.events.put(("error", f"Could not load Parakeet: {e}"))
+    # speech model -----------------------------------------------------
+    def load(self, name):
+        """Get a speech model ready in the background."""
+        self.say(f"Loading {name}...")
+        emit = lambda k, t: self.events.put((k, t))     # noqa: E731
 
+        def work():
+            try:
+                if name == "Whisper":
+                    if not (HERE / "whisper" / "model.bin").exists():
+                        raise RuntimeError("Whisper isn't installed on this computer")
+                    import compare
+                    e = compare.WhisperEngine(emit)
+                    if e.why_cpu:
+                        raise RuntimeError("Whisper couldn't use the graphics card, and would "
+                                           "be too slow without it")
+                else:
+                    e = Engine(emit)
+                self.events.put(("loaded", (name, e, "")))
+            except Exception as x:
+                self.events.put(("loaded", (name, None, str(x))))
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_model(self, name):
+        if name == self.model and self.engine:
+            return
+        self.model = name
+        self.slow = 0.0
+        self.get_b.pack_forget()
+        self.model_t.pack_forget()
+        self.style()
+        self.save()
+        if name in self.engines:
+            self.use(name)
+        else:
+            self.load(name)                   # the other one keeps going meanwhile
+
+    def use(self, name, why=""):
+        new = self.engine is not self.engines[name]
+        self.engine = self.engines[name]
+        self.engine.live = self.live
+        if why:                               # stays up, so the reason isn't missed
+            self.model_t["text"] = why
+            self.model_t.pack(fill="x", pady=(6, 0), after=self.model_b["Whisper"].master)
+        self.say("Listening" if self.worker else "Ready.")
+        if new:
+            self.restart()
+        if not self.worker:
+            self.go["state"] = "normal"
+
+    def loaded(self, name, engine, problem):
+        if engine:
+            self.engines[name] = engine
+            if name == self.model:
+                self.use(name, self.why)
+                self.why = ""
+        elif name == "Whisper":
+            if "installed" in problem:
+                self.get_b.pack(fill="x", pady=(6, 0), after=self.model_b["Whisper"].master)
+            self.fall_back(problem)
+        else:
+            self.say(f"Error: Could not load Parakeet: {problem}")
+            self.flag(self.RED)
+
+    def fall_back(self, problem):
+        """Whisper won't do on this computer, so carry on with Parakeet."""
+        if self.model != "Whisper":
+            return
+        self.model = "Parakeet"
+        self.why = f"{problem}. Using Parakeet."
+        self.style()
+        self.save()
+        if "Parakeet" in self.engines:
+            self.use("Parakeet", self.why)
+            self.why = ""
+        else:
+            self.load("Parakeet")
+
+    def get_whisper(self):
+        """Run the Whisper installer in its own window."""
+        if sys.platform == "win32":
+            import subprocess
+            py = Path(sys.executable).with_name("python.exe")
+            subprocess.Popen([str(py), str(HERE / "install_whisper.py")], cwd=str(HERE),
+                             creationflags=subprocess.CREATE_NEW_CONSOLE)
+            self.say("Whisper is installing in its own window (about 3 GB). When it says DONE, "
+                     "close Church Captions, open it again and pick Whisper.")
+
+    # setup ------------------------------------------------------------
     def inputs(self):
         """Fill the sound input list. Runs each time the list is opened."""
         if not self.worker:       # never rescan while a stream is open
             try:
-                names = [n for n, _ in list_inputs()]
+                self.names = [n for n, _ in list_inputs()]
             except Exception as e:
-                names = []
-                self.status["text"] = f"Could not list sound inputs: {e}"
-            self.input["values"] = names
-            want = self.input.get() or self.cfg.get("input", "")
-            self.input.set(want if want in names else (names[0] if names else ""))
-        self.input.bind("<<ComboboxSelected>>", lambda _e: self.restart())
+                self.names = []
+                self.say(f"Could not list sound inputs: {e}")
+            want = self.input.get()
+            self.input.set(want if want in self.names else (self.names or [""])[0])
+        m = self.input_m.list
+        m.delete(0, "end")
+        for n in self.names or ["No sound input found"]:
+            m.add_command(label=n, command=lambda n=n: self.set_input(n))
+
+    def set_input(self, name):
+        if name in self.names:
+            self.input.set(name)
+            self.save()
+            self.restart()
 
     def set_channel(self, name):
         self.channel = name
         self.style()
+        self.save()
         self.restart()
 
     def set_live(self):
+        self.live = not self.live
         if self.engine:
-            self.engine.live = self.live.get()
+            self.engine.live = self.live
         self.save()
 
     # transcript -------------------------------------------------------
@@ -1320,33 +1716,60 @@ class App:
         else:
             self.doc.set_live("")
 
+    # Words arrive in bursts. These type them out letter by letter at an even pace.
+    def queue_words(self, kind, text):
+        if self.pace and self.pace[-1][0] == "partial":
+            self.pace.pop()                   # newer words replace waiting ones
+        self.pace.append((kind, text))
+
+    def flow(self):
+        now = time.monotonic()
+        gone, self.next = min(0.2, now - self.next), now
+        while self.pace:
+            kind, text = self.pace[0]
+            waiting = sum(len(p[1]) for p in self.pace) - self.out
+            if self.out < len(text):
+                # about typing speed, faster when there is more to catch up on
+                self.out += gone * max(18.0, waiting / 0.8)
+                gone = 0.0
+            if self.out < len(text):
+                n = int(self.out)
+                end = text.find(" ", n)
+                part = text if end < 0 else text[:end]
+                self.doc.set_live(self.caps.show("partial", part, typed=n)[1])
+                return
+            if kind == "final":
+                self.pace.pop(0)
+                self.finish(text)
+                self.out = 0.0
+                continue
+            self.doc.set_live(self.caps.show("partial", text)[1])
+            self.out = float(len(text))
+            if len(self.pace) == 1:
+                return                        # all caught up; wait for more
+            self.pace.pop(0)
+
+    def flush_words(self):
+        for kind, text in self.pace:
+            if kind == "final":
+                self.finish(text)
+        self.pace, self.out = [], 0.0
+
     # start / stop -----------------------------------------------------
     def toggle(self):
         if self.worker:
             self.again = False
             self.worker.stop_flag.set()
             self.go["state"] = "disabled"
-            self.status["text"] = "Stopping..."
+            self.say("Stopping...")
         else:
             self.start()
 
-    def test_file(self):
-        p = self.filedialog.askopenfilename(
-            title="Pick a recording",
-            filetypes=[("Recordings", "*.wav *.mp3 *.flac *.ogg"), ("All files", "*.*")])
-        if p:
-            self.start(p)
-
     def start(self, wav=None):
         if not wav and not self.input.get():
-            self.status["text"] = "No sound input found. Plug in the soundboard interface, " \
-                                  "then open the sound input list."
+            self.say("No sound input found. Plug in the soundboard interface, then open the "
+                     "list under Sound.")
             return
-        if wav or self.wav:                   # keep tests out of the real transcript
-            self.transcript = None
-            self.edit_close()
-            self.doc.clear()
-            self.caps.clear()
         self.wav = wav
         self.listen()
         self.sidebar(False)                   # give the captions the whole window
@@ -1354,17 +1777,17 @@ class App:
     def listen(self):
         self.save()
         self.engine.fixes = load_fixes()
-        self.engine.live = self.live.get()
+        self.engine.live = self.live
         self.again = False
+        self.slow = 0.0
         self.worker = Worker(self.engine, self.events, self.input.get(), self.channel, self.wav)
         self.worker.start()
         keep_awake(True)
-        self.go.configure(text="Stop captions", bg="#b91c1c", state="normal")
-        self.test["state"] = "disabled"
+        self.paint(self.go, self.RED, "white")
+        self.go.configure(text="Stop captions", state="normal")
 
     def restart(self):
-        """Use a newly picked input or channel right away."""
-        self.save()
+        """Use a newly picked input, channel or model right away."""
         if self.worker and not self.wav:
             self.again = True
             self.worker.stop_flag.set()
@@ -1376,35 +1799,45 @@ class App:
             self.listen()
             return
         keep_awake(False)
-        self.go.configure(text="Start captions", bg="#15803d", state="normal")
-        self.test["state"] = "normal"
+        self.paint(self.go, self.GREEN, "white")
+        self.go.configure(text="Start captions", state="normal")
         if not self.status["text"].startswith("Error"):
-            self.status["text"] = "Stopped." if asked else "Recording finished."
+            self.say("Stopped." if asked else "Recording finished.")
+
+    def watch(self):
+        """If Whisper can't keep up for several seconds, go back to Parakeet."""
+        if self.worker and self.model == "Whisper" and self.engine is self.engines.get("Whisper"):
+            now = time.monotonic()
+            if self.engine.cost < 2.0:
+                self.slow = 0.0
+            elif not self.slow:
+                self.slow = now
+            elif now - self.slow > 8:
+                self.slow = 0.0
+                self.fall_back("Whisper couldn't keep up on this computer")
 
     def poll(self):
-        latest = None         # only the newest in-progress text matters
         try:
             while True:
                 kind, val = self.events.get_nowait()
-                if kind == "partial":
-                    latest = val
-                elif kind == "final":
-                    latest = None
-                    self.finish(val)
+                if kind in ("partial", "final"):
+                    self.queue_words(kind, val)
                 elif kind == "fixed":
                     self.caps.fix(val["id"], val["text"])
                     self.rewrite()
                 elif kind == "status":
-                    self.status["text"] = val
-                    self.flag("#b91c1c" if "problem" in val else None)
+                    self.say(val)
+                    self.flag(self.RED if "problem" in val else None)
                 elif kind == "error":
-                    self.status["text"] = "Error: " + val
-                    self.flag("#b91c1c")
+                    self.say("Error: " + val)
+                    self.flag(self.RED)
+                elif kind == "loaded":
+                    self.loaded(*val)
                 elif kind == "newer":
-                    self.news["text"] = f"Version {val} is available."
-                    self.notice.pack(fill="x", pady=4, before=self.go)
+                    self.news["text"] = f"Version {val} is available"
+                    self.notice.pack(fill="x", pady=(0, 10), before=self.go)
                     if not self.alert:
-                        self.flag("#2563eb")
+                        self.flag(self.BLUE)
                 elif kind == "updated":
                     changed, words = val
                     self.up["state"] = "normal"
@@ -1412,23 +1845,22 @@ class App:
                         self.updated = True
                         self.dismiss()
                     if self.engine:
-                        self.go["state"] = self.test["state"] = "normal"
-                    self.status["text"] = words + (
-                        " Close Church Captions and open it again." if changed else "")
-                elif kind == "ready":
-                    self.status["text"] = "Ready."
-                    self.go["state"] = self.test["state"] = "normal"
+                        self.go["state"] = "normal"
+                    self.say(words + (
+                        " Close Church Captions and open it again." if changed else ""))
                 elif kind == "stopped" and val is self.worker:
                     self.stopped()
         except queue.Empty:
             pass
-        if latest is not None:
-            self.doc.set_live(self.caps.show("partial", latest)[1])
+        self.flow()
+        self.watch()
+        if self.caps.editing and time.monotonic() - self.typed > 15:
+            self.done_editing()
         lv = self.worker.level if self.worker else 0.0
         db = 20 * np.log10(max(lv, 1e-4))
-        self.meter.coords(self.bar, 0, 0, int(288 * max(0, min(1, (db + 60) / 60))), 12)
-        self.meter.itemconfigure(self.bar, fill="#e33" if lv > 0.98 else "#3c3")
-        self.root.after(60, self.poll)
+        self.meter.coords(self.bar, 0, 0, int((self.W - 40) * max(0, min(1, (db + 60) / 60))), 6)
+        self.meter.itemconfigure(self.bar, fill="#ef4444" if lv > 0.98 else "#22c55e")
+        self.root.after(20, self.poll)
 
     def quit(self):
         if self.worker:
@@ -1437,12 +1869,15 @@ class App:
                 return
             self.worker.stop_flag.set()
             self.worker.join(5)
-            while not self.events.empty():      # keep the last words
-                kind, val = self.events.get_nowait()
-                if kind == "final":
-                    self.finish(val)
-                elif kind == "fixed":
-                    self.rewrite()
+        while not self.events.empty():        # keep the last words
+            kind, val = self.events.get_nowait()
+            if kind == "final":
+                self.queue_words(kind, val)
+            elif kind == "fixed":
+                self.caps.fix(val["id"], val["text"], False)
+                self.rewrite()
+        self.flush_words()
+        self.sync()
         self.save()
         self.root.destroy()
 
