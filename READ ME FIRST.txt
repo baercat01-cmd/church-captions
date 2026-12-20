@@ -27,9 +27,9 @@ USE IT (no internet needed)
 2. Open Church Captions from the desktop.
 3. Pick the sound input and the caption screen, then Start captions.
    The level bar should move when someone talks, without turning red.
-4. The button in the top right corner of the caption screen opens the sidebar:
-   text size, colors, pause, Hide (keeps running) and Exit (stops).
-   Esc also hides the captions. "Show captions" brings them back.
+4. At the top right of the caption screen: X stops and closes, the dash hides
+   the captions but keeps running (Esc does too), and the three lines open the
+   sidebar for text size, colors and pause. "Show captions" brings them back.
 5. Scroll up any time to read earlier text. "Jump to live" goes back.
 
 TEST FIRST

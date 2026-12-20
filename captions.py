@@ -427,13 +427,10 @@ class CaptionText:
 
     def __init__(self, tk, parent, pad=(18, 14)):
         self.frame = tk.Frame(parent, bd=0)
-        self.bar = tk.Scrollbar(self.frame, width=18)
-        self.bar.pack(side="right", fill="y")
         self.text = tk.Text(self.frame, wrap="word", bd=0, width=1, height=1, padx=pad[0],
                             pady=pad[1], highlightthickness=0, state="disabled", takefocus=0,
-                            cursor="arrow", yscrollcommand=self.bar.set)
+                            cursor="arrow")
         self.text.pack(side="left", fill="both", expand=True)
-        self.bar.configure(command=self._drag)
         self.jump = tk.Button(self.frame, text="Jump to live", command=self.live_again,
                               font=("Segoe UI", 14, "bold"), bg="#2563eb", fg="white",
                               bd=0, padx=16, pady=8)
@@ -444,8 +441,8 @@ class CaptionText:
         self.following = True
         self.clear()
 
-    def _drag(self, *a):
-        self.text.yview(*a)
+    def page(self, way):
+        self.text.yview_scroll(way, "pages")
         self._scrolled()
 
     def _scrolled(self):
@@ -680,12 +677,21 @@ class App:
         c.title("Captions")
         c.overrideredirect(True)
         c.geometry(f"{w}x{h}+{x}+{y}")
+        self.top = tk.Frame(c)
+        self.top.pack(side="top", fill="x")
+        self.tops = []
+        for sign, cmd in (("\u2715", self.stop), ("\u2013", self.hide),
+                          ("\u2630", lambda: self.sidebar(not self.side.winfo_ismapped()))):
+            b = tk.Button(self.top, text=sign, command=cmd, font=("Segoe UI", 16), bd=0,
+                          highlightthickness=0, width=3, pady=2, takefocus=0)
+            b.pack(side="right", padx=2, pady=2)
+            self.tops.append(b)
         self.build_side(c)
         self.caps = CaptionText(tk, c, (int(w * 0.04), int(h * 0.04)))
         self.caps.frame.pack(side="left", fill="both", expand=True)
-        self.tab = tk.Button(c, text="\u2630", font=("Segoe UI", 18), bd=0, padx=10, pady=2,
-                             command=lambda: self.sidebar(True))
         c.bind("<Escape>", lambda _e: self.hide())
+        c.bind("<Prior>", lambda _e: self.caps.page(-1))
+        c.bind("<Next>", lambda _e: self.caps.page(1))
         self.sidebar(False)
         self.style()
 
@@ -733,16 +739,12 @@ class App:
         label("Captions")
         self.pause_b = button(s, "Pause", self.pause)
         button(s, "Clear screen", self.clear)
-        button(s, "Exit (stop captions)", self.stop, "#b91c1c", side="bottom", fill="x", pady=4)
-        button(s, "Hide (keep running)", self.hide, side="bottom", fill="x", pady=4)
 
     def sidebar(self, show):
         if show:
-            self.tab.place_forget()
             self.side.pack(side="right", fill="y", before=self.caps.frame)
         else:
             self.side.pack_forget()
-            self.tab.place(relx=1.0, x=-24, y=6, anchor="ne")
         self.cap.after(30, lambda: self.caps.following and self.caps.text.see("end"))
 
     def resize(self, way):
@@ -766,7 +768,11 @@ class App:
             for w, b in self.weight_b.items():
                 b["bg"] = "#2563eb" if w == self.weight else "#374151"
             bg, fg = THEMES[self.theme]
-            self.tab.configure(bg=bg, fg=fg, activebackground=bg, activeforeground=fg)
+            self.top.configure(bg=bg)
+            for b in self.tops:
+                red = b is self.tops[0]
+                b.configure(bg=bg, fg=fg, activebackground="#b91c1c" if red else "#6b7280",
+                            activeforeground="white")
 
     def hide(self):
         """Close the caption screen but keep transcribing."""
