@@ -32,9 +32,11 @@ USE IT (no internet needed)
 4. Everything is in the sidebar: start and stop, text, colors, speech model and
    transcripts. Drag the lines beside the text to change its margins.
    The three lines turn red if the sound drops out.
-5. Minimize keeps the captions running. X asks before it stops and closes.
+5. Pause at the bottom right of the captions stops listening, and Resume carries
+   on in the same transcript. Nothing said during a pause is written.
+6. Minimize keeps the captions running. X asks before it stops and closes.
    F11 fills the screen with no title bar; Esc brings it back.
-6. Scroll up any time to read earlier text. "Jump to live" goes back.
+7. Scroll up any time to read earlier text. "Jump to live" goes back.
 
 FIXING MISTAKES DURING THE SERVICE
 On this computer: click in the captions and type, like a document. Ctrl+Z undoes.

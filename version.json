@@ -1,8 +1,8 @@
 {
-  "version": 9,
-  "notes": "Type right in the captions, movable margins, letter-by-letter writing, Parakeet or Whisper, and a new sidebar.",
+  "version": 10,
+  "notes": "Faster and smoother writing, a Pause button on the captions, and the version number in the sidebar.",
   "files": {
-    "captions.py": "5f2e742a2ec98b949b4037cdd337fa64b8cbb89ec18988d3e0248a8d980690da",
+    "captions.py": "aad5641d90c6b961694fe6e9a263202671df1b65469b2afd80ae020a3872f18b",
     "compare.py": "fc3478b96ac8f4775f6f8c283fc676e0d66947ce746b98b44ab58d88f0354fe9",
     "updater.py": "5b1271bebd42833b85e58d9ea5b3346d2a48c056e9ad537a8a695b0af65e6e72",
     "icon.ico": "1e05515e117d87546795fd87389e5d44a9151a22ee1960c5d3af31af731e60a9",

@@ -152,13 +152,17 @@ class Engine:
         return text
 
     def _partial(self, text):
-        """Put a word on screen only once two hearings in a row agree on it."""
+        """Put a word on screen only once two hearings in a row agree on it.
+
+        The newest word always waits, since it may be half spoken. Showing words sooner
+        than this was tried: it saved little time and more than doubled the mistakes.
+        """
         heard = text.split()
         self.locked, to = line_up(self.locked, heard)
         new = heard[to[-1]:]
         _, was = line_up(self.locked, self.before)
         old = self.before[was[-1]:]
-        for n, o in zip(new[:-1], old):       # the newest word is often half spoken
+        for n, o in zip(new[:-1], old):
             if plain(n) != plain(o):
                 break
             self.locked.append(n)
@@ -202,7 +206,7 @@ class Engine:
 
     def _update(self):
         secs = len(self.buf) / RATE
-        wait = max(0.5, 2.0 * self.cost)
+        wait = max(0.25, 1.2 * self.cost)
         if (len(self.buf) - self.last_len) / RATE < wait:
             return
         if not self.live and secs < SOFT_MAX:
@@ -776,10 +780,16 @@ proc %(w)s {cmd args} {
 """
 
 
+def blend(a, b, part):
+    """A color part of the way from a to b."""
+    return "#" + "".join(f"{round(x + (y - x) * part):02x}" for x, y in zip(a, b))
+
+
 class CaptionText:
     """Captions that flow as paragraphs, glide upward, and can be edited while they run."""
     PARAGRAPH = 500       # start a new paragraph after about this many letters
     PAUSE = 5.0           # ...or after this many quiet seconds
+    FADE = 7              # the newest letters fade in over this many
     KEEP = 1500           # paragraphs kept for scrolling back
 
     def __init__(self, tk, parent, pad=(18, 14), editable=False, margins=None, moved=None):
@@ -855,7 +865,7 @@ class CaptionText:
                 t.see("end")                   # far behind: go straight there
             elif not (self.editing and (spot is None or spot[1] < self.pad[1] + step)):
                 t.yview_scroll(step, "pixels")  # unless it would push the cursor off screen
-            wait = 16
+            wait = 15
         t.after(wait, self._glide)
 
     def say(self, words, ms=2500):
@@ -913,7 +923,9 @@ class CaptionText:
         w = self.frame.winfo_width()
         left = max(self.pad[0], int(self.margins[0] * w))
         right = max(self.pad[0], int(self.margins[1] * w))
-        self.text.place(x=left, y=0, width=max(80, w - left - right), relheight=1.0)
+        # With almost no margin, keep the words above the Pause button.
+        foot = -50 if self.moved and right < 130 else 0
+        self.text.place(x=left, y=0, width=max(80, w - left - right), relheight=1.0, height=foot)
         for g, x in zip(self.grips, (left - 14, w - right + 14)):
             g.place(x=x, y=0, anchor="n", relheight=1.0)
         if self.following:
@@ -928,6 +940,9 @@ class CaptionText:
                             inactiveselectbackground="#2563eb",
                             spacing2=size // 3, spacing3=size)
         self.text.tag_configure("unseen", foreground=bg)
+        ends = [[v // 257 for v in self.text.winfo_rgb(x)] for x in (bg, fg)]
+        for k in range(1, self.FADE):
+            self.text.tag_configure(f"fade{k}", foreground=blend(*ends, k / self.FADE))
         self.frame.configure(bg=bg)
         self.faint = "#4a4d52" if theme.endswith("dark") else "#c9c2b2"
         for g in self.grips:
@@ -946,10 +961,11 @@ class CaptionText:
         self.length, self.when, self.gap = 0, 0.0, None
         self.live_again()
 
-    def show(self, kind, text, line=None, typed=None):
+    def show(self, kind, text, line=None, typed=None, solid=0):
         """Draw a phrase at the bottom. Returns (gap, text) as drawn.
 
-        typed is how many letters are visible so far. The rest of the word is there but
+        typed is how far the writing has come, in letters; the last few are still fading
+        in, so it runs to FADE past the end. The rest of the word is there but
         invisible, so a word never starts on one line and then hops to the next.
         """
         t = self.text
@@ -978,9 +994,15 @@ class CaptionText:
                 t.delete(f"live+{same}c", "end-1c")
             if len(new) > same:
                 t.insert("end-1c", new[same:])
-            t.tag_remove("unseen", "live", "end")
-            if text and typed is not None and typed < len(text):
-                t.tag_add("unseen", f"live+{len(gap) + typed}c", "end-1c")
+            for tag in ("unseen", *(f"fade{k}" for k in range(1, self.FADE))):
+                t.tag_remove(tag, "live", "end")
+            if text and typed is not None:
+                base = len(gap)
+                if typed < len(text):
+                    t.tag_add("unseen", f"live+{base + typed}c", "end-1c")
+                for k in range(1, self.FADE):
+                    if solid <= typed - k < len(text):
+                        t.tag_add(f"fade{k}", f"live+{base + typed - k}c")
             if t.compare(caret, "<=", "live"):
                 t.mark_set("insert", caret)    # the typing cursor stays put
             if kind == "final":
@@ -1061,6 +1083,8 @@ class App:
         self.me = ("Church PC", "here")
         self.typed, self.before, self.undos, self.offers = 0.0, {}, [], []
         self.pace, self.out, self.next, self.slow = [], 0.0, 0.0, 0.0
+        self.rate, self.drawn, self.solid = 0.0, "", 0
+        self.came, self.every = 0.0, 0.35
         try:
             self.cfg = json.loads(SETTINGS.read_text())
         except (OSError, ValueError):
@@ -1091,6 +1115,11 @@ class App:
         self.caps = CaptionText(tk, r, (30, 32), editable=True, moved=self.save,
                                 margins=m if ok else (0.15, 0.15))
         self.caps.frame.pack(side="left", fill="both", expand=True)
+        self.hold_b = self.key(self.caps.frame, "", self.toggle, size=11, bold=True,
+                               side="bottom")
+        self.hold_b.pack_forget()
+        self.hold_b.place(relx=1.0, rely=1.0, x=-14, y=-12, anchor="se")
+        self.hold_b.configure(width=9)
         self.build_offer(r)
         self.tab = tk.Button(r, text="\u2630", font=("Segoe UI", 16), bd=0, width=3,
                              highlightthickness=0, takefocus=0,
@@ -1232,6 +1261,8 @@ class App:
         head.pack(fill="x", pady=(0, 8))
         tk.Label(head, text="Church Captions", bg=self.BG, fg="white",
                  font=("Segoe UI", 14, "bold")).pack(side="left")
+        tk.Label(head, text=f"version {version()}", bg=self.BG, fg=self.DIM,
+                 font=("Segoe UI", 10)).pack(side="left", padx=(8, 0), pady=(4, 0))
         self.key(head, "\u2715", lambda: self.sidebar(False), self.BG, self.DIM, side="right")
 
         self.notice = tk.Frame(s, bg=self.BLUE, padx=12, pady=10)
@@ -1470,6 +1501,7 @@ class App:
         for name, edge in self.swatch.items():
             edge["bg"] = "#60a5fa" if name == self.theme else self.BG
         self.flag(self.alert)
+        self.show_hold()
         dark_title(self.root, self.theme in ("soft dark", "dark"))
 
     def resize(self, way):
@@ -1478,6 +1510,15 @@ class App:
         self.size.set(max(12, min(140, now + way * step)))
         self.style()
         self.save()
+
+    def show_hold(self):
+        """The Pause / Resume button at the bottom right of the captions."""
+        bg, fg = THEMES[self.theme]
+        soft = "#2f333a" if self.theme.endswith("dark") else "#ddd5c3"
+        self.paint(self.hold_b, soft, fg)
+        self.hold_b.configure(
+            text="Pause" if self.worker else "Resume" if self.doc.lines else "Start",
+            state="normal" if self.engine else "disabled")
 
     def set_column(self, name):
         side = dict(Narrow=0.28, Medium=0.15, Wide=0.02)[name]
@@ -1532,7 +1573,7 @@ class App:
 
     def update(self):
         if self.worker:
-            self.say("Stop the captions before updating.")
+            self.say("Pause the captions before updating.")
             return
         self.up["state"] = self.go["state"] = "disabled"
         self.say("Updating...")
@@ -1594,6 +1635,7 @@ class App:
             self.restart()
         if not self.worker:
             self.go["state"] = "normal"
+        self.show_hold()
 
     def loaded(self, name, engine, problem):
         if engine:
@@ -1718,33 +1760,52 @@ class App:
 
     # Words arrive in bursts. These type them out letter by letter at an even pace.
     def queue_words(self, kind, text):
+        now = time.monotonic()
         if self.pace and self.pace[-1][0] == "partial":
-            self.pace.pop()                   # newer words replace waiting ones
+            old = self.pace.pop()[1]          # newer words replace waiting ones
+            if not self.pace and self.out > len(old):
+                self.out = float(len(old))    # caught up: carry on from the last letter
+                self.solid = len(old)
+            # How often words arrive sets the pace, so the writing doesn't stop and start.
+            self.every += (min(0.8, now - self.came) - self.every) * 0.3
+        self.came = now
         self.pace.append((kind, text))
+        self.drawn = ""
 
     def flow(self):
         now = time.monotonic()
-        gone, self.next = min(0.2, now - self.next), now
+        gone, self.next = min(0.1, now - self.next), now
+        if not self.pace:
+            self.rate = 0.0
+            return
+        # Aim to finish just as the next words arrive, easing between speeds.
+        waiting = sum(len(p[1]) for p in self.pace) - self.out
+        goal = max(22.0, waiting / max(0.3, self.every))
+        self.rate += (goal - self.rate) * min(1.0, gone * 9)
+        move = gone * self.rate
+        fade = self.caps.FADE
         while self.pace:
             kind, text = self.pace[0]
-            waiting = sum(len(p[1]) for p in self.pace) - self.out
-            if self.out < len(text):
-                # about typing speed, faster when there is more to catch up on
-                self.out += gone * max(18.0, waiting / 0.8)
-                gone = 0.0
-            if self.out < len(text):
+            # A phrase with another behind it doesn't wait for its last letters to fade in.
+            end = len(text) + (fade if len(self.pace) == 1 else 0)
+            step = min(move, max(0.0, end - self.out))
+            self.out += step
+            move -= step
+            if self.out < end:
                 n = int(self.out)
-                end = text.find(" ", n)
-                part = text if end < 0 else text[:end]
-                self.doc.set_live(self.caps.show("partial", part, typed=n)[1])
+                stop = text.find(" ", n)
+                part = text if stop < 0 else text[:stop]
+                self.doc.set_live(self.caps.show("partial", part, typed=n,
+                                                 solid=self.solid)[1])
                 return
             if kind == "final":
                 self.pace.pop(0)
                 self.finish(text)
-                self.out = 0.0
+                self.out, self.solid = 0.0, 0
                 continue
-            self.doc.set_live(self.caps.show("partial", text)[1])
-            self.out = float(len(text))
+            if self.drawn != text:
+                self.drawn = text
+                self.doc.set_live(self.caps.show("partial", text)[1])
             if len(self.pace) == 1:
                 return                        # all caught up; wait for more
             self.pace.pop(0)
@@ -1761,7 +1822,8 @@ class App:
             self.again = False
             self.worker.stop_flag.set()
             self.go["state"] = "disabled"
-            self.say("Stopping...")
+            self.hold_b["state"] = "disabled"
+            self.say("Pausing...")
         else:
             self.start()
 
@@ -1784,7 +1846,8 @@ class App:
         self.worker.start()
         keep_awake(True)
         self.paint(self.go, self.RED, "white")
-        self.go.configure(text="Stop captions", state="normal")
+        self.go.configure(text="Pause captions", state="normal")
+        self.show_hold()
 
     def restart(self):
         """Use a newly picked input, channel or model right away."""
@@ -1800,9 +1863,11 @@ class App:
             return
         keep_awake(False)
         self.paint(self.go, self.GREEN, "white")
-        self.go.configure(text="Start captions", state="normal")
+        self.go.configure(text="Resume captions" if self.doc.lines else "Start captions",
+                          state="normal")
+        self.show_hold()
         if not self.status["text"].startswith("Error"):
-            self.say("Stopped." if asked else "Recording finished.")
+            self.say("Paused." if asked else "Recording finished.")
 
     def watch(self):
         """If Whisper can't keep up for several seconds, go back to Parakeet."""
@@ -1860,7 +1925,7 @@ class App:
         db = 20 * np.log10(max(lv, 1e-4))
         self.meter.coords(self.bar, 0, 0, int((self.W - 40) * max(0, min(1, (db + 60) / 60))), 6)
         self.meter.itemconfigure(self.bar, fill="#ef4444" if lv > 0.98 else "#22c55e")
-        self.root.after(20, self.poll)
+        self.root.after(15, self.poll)
 
     def quit(self):
         if self.worker:
@@ -1885,6 +1950,7 @@ class App:
 def main():
     if sys.platform == "win32":
         try:
+            ctypes.windll.winmm.timeBeginPeriod(1)     # even timing for the writing
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
