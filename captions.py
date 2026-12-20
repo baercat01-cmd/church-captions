@@ -381,6 +381,26 @@ def monitors():
     return sorted(found, key=lambda m: (m[:2] != (0, 0), m[0], m[1]))
 
 
+def version():
+    try:
+        return json.loads((HERE / "version.json").read_text())["version"]
+    except (OSError, ValueError, KeyError):
+        return "?"
+
+
+def dark_title(window, dark):
+    """Match the Windows title bar to the caption colors."""
+    if sys.platform == "win32":
+        try:
+            window.update_idletasks()
+            on = ctypes.c_int(1 if dark else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(ctypes.windll.user32.GetParent(window.winfo_id())),
+                20, ctypes.byref(on), 4)
+        except Exception:
+            pass
+
+
 def dress(root, app_id):
     """Use our own icon on the window and the taskbar."""
     if sys.platform == "win32":
@@ -511,91 +531,223 @@ class CaptionText:
 
 
 class App:
+    """One window: the captions, with every control in the sidebar."""
+    SIDE, KEY = "#1f2937", "#374151"
 
     def __init__(self, tk, ttk, filedialog, messagebox):
-        self.tk, self.filedialog, self.messagebox = tk, filedialog, messagebox
+        self.tk, self.ttk = tk, ttk
+        self.filedialog, self.messagebox = filedialog, messagebox
         self.events = queue.Queue()
-        self.engine = self.worker = None
-        self.cap = None
-        self.transcript = None
+        self.engine = self.worker = self.transcript = self.wav = None
+        self.again = self.updated = False
+        self.alert = None
         try:
             self.cfg = json.loads(SETTINGS.read_text())
         except (OSError, ValueError):
             self.cfg = {}
 
+        def pick(key, allowed, default):
+            return self.cfg.get(key) if self.cfg.get(key) in allowed else default
+
         r = self.root = tk.Tk()
-        r.title("Church Captions")
+        r.title(f"Church Captions {version()}")
         dress(r, "ChurchCaptions.Main")
-        r.resizable(False, False)
+        r.minsize(640, 400)
         r.protocol("WM_DELETE_WINDOW", self.quit)
-        f = ttk.Frame(r, padding=16)
-        f.grid()
-        pad = dict(sticky="w", pady=5)
-
-        ttk.Label(f, text="Sound input").grid(row=0, column=0, **pad)
-        self.input = ttk.Combobox(f, width=44, state="readonly")
-        self.input.grid(row=0, column=1, columnspan=2, **pad)
-        ttk.Button(f, text="Refresh", command=self.refresh).grid(row=0, column=3, padx=6)
-
-        ttk.Label(f, text="Channel").grid(row=1, column=0, **pad)
-        self.channel = ttk.Combobox(f, width=12, state="readonly",
-                                    values=["Both", "Left", "Right"])
-        self.channel.set(self.cfg.get("channel", "Both"))
-        self.channel.grid(row=1, column=1, **pad)
-
-        ttk.Label(f, text="Caption screen").grid(row=2, column=0, **pad)
-        self.screen = ttk.Combobox(f, width=24, state="readonly")
-        self.screen.grid(row=2, column=1, **pad)
-
-        ttk.Label(f, text="Text size").grid(row=3, column=0, **pad)
-        self.size = tk.IntVar(value=self.cfg.get("size", 60))
-        self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "soft dark"
-        self.font = self.cfg.get("font") if self.cfg.get("font") in FONTS else FONTS[0]
-        self.weight = self.cfg.get("weight") if self.cfg.get("weight") in WEIGHTS else "Thin"
-        tk.Scale(f, from_=12, to=140, orient="horizontal", length=280,
-                 variable=self.size, command=lambda _v: self.style()).grid(
-                     row=3, column=1, columnspan=2, **pad)
-
+        self.size = tk.IntVar(value=self.cfg.get("size", 48))
         self.live = tk.BooleanVar(value=self.cfg.get("live", True))
-        ttk.Checkbutton(f, text="Show words while the sentence is still being spoken",
-                        variable=self.live, command=self.set_live).grid(
-                            row=4, column=1, columnspan=3, **pad)
+        self.theme = pick("theme", THEMES, "soft dark")
+        self.font = pick("font", FONTS, FONTS[0])
+        self.weight = pick("weight", WEIGHTS, "Thin")
+        self.place()
 
-        ttk.Label(f, text="Sound level").grid(row=5, column=0, **pad)
-        self.meter = tk.Canvas(f, width=320, height=18, bg="#222", highlightthickness=0)
-        self.meter.grid(row=5, column=1, columnspan=2, **pad)
-        self.bar = self.meter.create_rectangle(0, 0, 0, 18, fill="#3c3", width=0)
-
-        b = ttk.Frame(f)
-        b.grid(row=6, column=0, columnspan=4, pady=(12, 4), sticky="w")
-        self.go = ttk.Button(b, text="Start captions", command=self.toggle, state="disabled")
-        self.go.grid(row=0, column=0, padx=(0, 6))
-        self.test = ttk.Button(b, text="Test with a recording...",
-                               command=self.test_file, state="disabled")
-        self.test.grid(row=0, column=1, padx=6)
-        self.reopen = ttk.Button(b, text="Show captions", command=self.unhide,
-                                 state="disabled")
-        self.reopen.grid(row=0, column=2, padx=6)
-        ttk.Button(b, text="Transcripts", command=self.open_folder).grid(row=0, column=3, padx=6)
-
-        self.status = ttk.Label(f, text="Loading Parakeet...", wraplength=520)
-        self.status.grid(row=7, column=0, columnspan=4, **pad)
-
-        # Only on screen when there is a newer version.
-        self.notice = tk.Frame(f, bg="#2563eb", padx=12, pady=8)
-        self.news = tk.Label(self.notice, bg="#2563eb", fg="white",
-                             font=("Segoe UI", 10, "bold"))
-        self.news.pack(side="left")
-        self.later = ttk.Button(self.notice, text="Later", command=self.notice.grid_remove)
-        self.later.pack(side="right")
-        self.up = ttk.Button(self.notice, text="Update now", command=self.update)
-        self.up.pack(side="right", padx=8)
-        self.updated = False
-
-        self.refresh()
+        self.build_side(r, pick("channel", ("Both", "Left", "Right"), "Both"))
+        self.caps = CaptionText(tk, r, (48, 32))
+        self.caps.frame.pack(side="left", fill="both", expand=True)
+        self.tab = tk.Button(r, text="\u2630", font=("Segoe UI", 16), bd=0, width=3,
+                             highlightthickness=0, takefocus=0,
+                             command=lambda: self.sidebar(True))
+        r.bind("<F11>", lambda _e: r.attributes("-fullscreen", not r.attributes("-fullscreen")))
+        r.bind("<Escape>", lambda _e: r.attributes("-fullscreen", False))
+        r.bind("<Prior>", lambda _e: self.caps.page(-1))
+        r.bind("<Next>", lambda _e: self.caps.page(1))
+        self.sidebar(True)
+        self.style()
+        self.inputs()
         threading.Thread(target=self.load, daemon=True).start()
         self.look()
         r.after(50, self.poll)
+
+    # window -----------------------------------------------------------
+    def place(self):
+        """Open where it was last time, as long as that screen is still there."""
+        r = self.root
+        m = re.fullmatch(r"(\d+)x(\d+)\+?(-?\d+)\+?(-?\d+)", str(self.cfg.get("window", "")))
+        x, y = (int(m[3]), int(m[4])) if m else (60, 40)
+        mons = monitors()
+        if m and (not mons or any(a <= x + 80 < a + w and b <= y + 20 < b + h
+                                  for a, b, w, h in mons)):
+            r.geometry(f"{m[1]}x{m[2]}+{x}+{y}")
+        else:
+            r.geometry("1100x700+60+40")
+        if sys.platform == "win32" and self.cfg.get("full", True):
+            r.update_idletasks()
+            r.state("zoomed")
+
+    def build_side(self, r, channel):
+        tk, ttk = self.tk, self.ttk
+        self.side = tk.Frame(r, bg=self.SIDE, width=320)
+        self.side.pack_propagate(False)
+        # A canvas, so the sidebar can be wheel-scrolled on a small screen.
+        can = tk.Canvas(self.side, bg=self.SIDE, highlightthickness=0, width=320)
+        can.pack(fill="both", expand=True)
+        s = tk.Frame(can, bg=self.SIDE, padx=16, pady=10)
+        can.create_window(0, 0, window=s, anchor="nw", width=320)
+        s.bind("<Configure>", lambda _e: can.configure(scrollregion=can.bbox("all")))
+
+        def wheel(e):
+            if can.yview() != (0.0, 1.0):
+                can.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+        def label(text):
+            tk.Label(s, text=text, bg=self.SIDE, fg="#cbd5e1", anchor="w",
+                     font=("Segoe UI", 10)).pack(fill="x", pady=(9, 2))
+
+        def row():
+            f = tk.Frame(s, bg=self.SIDE)
+            f.pack(fill="x")
+            return f
+
+        def button(parent, text, cmd, bg=self.KEY, fg="white", share=False, pady=5):
+            b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, bd=0, pady=pady,
+                          activebackground="#4b5563", activeforeground="white", takefocus=0,
+                          disabledforeground="#9ca3af", font=("Segoe UI", 11, "bold"))
+            b.pack(**(dict(side="left", fill="x", expand=True, padx=1) if share
+                      else dict(fill="x", pady=2)))
+            return b
+
+        button(s, "Close sidebar  \u00bb", lambda: self.sidebar(False))
+        self.notice = tk.Frame(s, bg="#2563eb", padx=10, pady=8)
+        self.news = tk.Label(self.notice, bg="#2563eb", fg="white", anchor="w",
+                             font=("Segoe UI", 11, "bold"))
+        self.news.pack(fill="x", pady=(0, 6))
+        n = tk.Frame(self.notice, bg="#2563eb")
+        n.pack(fill="x")
+        self.up = button(n, "Update now", self.update, "white", "#1d4ed8", True)
+        button(n, "Later", self.dismiss, "#1d4ed8", "white", True)
+
+        self.go = button(s, "Start captions", self.toggle, "#15803d", pady=9)
+        self.go["state"] = "disabled"
+        self.status = tk.Label(s, text="Loading Parakeet...", bg=self.SIDE, fg="white",
+                               anchor="w", justify="left", wraplength=284,
+                               font=("Segoe UI", 10))
+        self.status.pack(fill="x", pady=(2, 4))
+
+        label("Sound input and level")
+        self.input = ttk.Combobox(s, state="readonly", postcommand=self.inputs)
+        self.input.pack(fill="x")
+        self.meter = tk.Canvas(s, width=288, height=12, bg="#111827", highlightthickness=0)
+        self.meter.pack(fill="x", pady=6)
+        self.bar = self.meter.create_rectangle(0, 0, 0, 12, fill="#3c3", width=0)
+        f = row()
+        self.channel_b = {c: button(f, c, lambda c=c: self.set_channel(c), share=True)
+                          for c in ("Both", "Left", "Right")}
+        self.channel = channel
+
+        label("Text size")
+        f = row()
+        button(f, "A \u2212", lambda: self.resize(-1), share=True)
+        tk.Label(f, textvariable=self.size, bg=self.SIDE, fg="white", width=5,
+                 font=("Segoe UI", 12, "bold")).pack(side="left")
+        button(f, "A +", lambda: self.resize(1), share=True)
+        label("Colors")
+        f = row()
+        for name in THEMES:
+            button(f, "Soft" if name.startswith("soft") else "Bright",
+                   lambda n=name: self.set_look(theme=n), *THEMES[name], share=True)
+        label("Letters")
+        f = row()
+        self.weight_b = {w: button(f, w, lambda w=w: self.set_look(weight=w), share=True)
+                         for w in WEIGHTS}
+        self.font_b = button(s, "", lambda: self.set_look(
+            font=FONTS[(FONTS.index(self.font) + 1) % len(FONTS)]))
+        label("More")
+        tk.Checkbutton(s, text="Show words as they are spoken", variable=self.live,
+                       command=self.set_live, bg=self.SIDE, fg="white", selectcolor="#111827",
+                       activebackground=self.SIDE, activeforeground="white", anchor="w",
+                       font=("Segoe UI", 10), bd=0, highlightthickness=0).pack(fill="x")
+        f = row()
+        button(f, "Clear screen", self.clear, share=True)
+        button(f, "Transcripts", self.open_folder, share=True)
+        self.test = button(s, "Test with a recording...", self.test_file)
+        self.test["state"] = "disabled"
+
+        def bind(w):
+            if w is not self.input:
+                w.bind("<MouseWheel>", wheel)
+            for child in w.winfo_children():
+                bind(child)
+        bind(self.side)
+
+    def sidebar(self, show):
+        if show:
+            self.tab.place_forget()
+            self.side.pack(side="right", fill="y", before=self.caps.frame)
+        else:
+            self.side.pack_forget()
+            self.tab.place(relx=1.0, x=-8, y=6, anchor="ne")
+            self.tab.lift()
+        self.root.after(30, lambda: self.caps.following and self.caps.text.see("end"))
+
+    def flag(self, color):
+        """Color the sidebar button when something needs a look: red or blue."""
+        self.alert = color
+        bg, fg = THEMES[self.theme]
+        self.tab.configure(bg=color or bg, fg="white" if color else fg,
+                           activebackground="#6b7280", activeforeground="white")
+
+    # look -------------------------------------------------------------
+    def style(self):
+        self.caps.style(self.size.get(), self.theme, self.font, self.weight)
+        self.root.configure(bg=THEMES[self.theme][0])
+        self.font_b["text"] = f"Font: {self.font}"
+        for group, on in ((self.weight_b, self.weight), (self.channel_b, self.channel)):
+            for name, b in group.items():
+                b["bg"] = "#2563eb" if name == on else self.KEY
+        self.flag(self.alert)
+        dark_title(self.root, self.theme in ("soft dark", "dark"))
+
+    def resize(self, way):
+        now = self.size.get()
+        step = 2 if now + way <= 40 else 5     # finer steps for small text
+        self.size.set(max(12, min(140, now + way * step)))
+        self.style()
+        self.save()
+
+    def set_look(self, **look):
+        """theme, font or weight, from the sidebar buttons."""
+        for k, v in look.items():
+            setattr(self, k, v)
+        self.style()
+        self.save()
+
+    def clear(self):
+        self.caps.clear()
+
+    def save(self):
+        full = sys.platform == "win32" and self.root.state() == "zoomed"
+        window = self.cfg.get("window", "")
+        if self.root.state() == "normal":
+            window = self.root.geometry()
+        elif full:                            # remember which screen it fills
+            window = f"1100x700{self.root.winfo_rootx() + 60:+d}{self.root.winfo_rooty() + 40:+d}"
+        self.cfg = dict(input=self.input.get(), channel=self.channel, size=self.size.get(),
+                        live=self.live.get(), theme=self.theme, font=self.font,
+                        weight=self.weight, window=window, full=full)
+        try:
+            SETTINGS.write_text(json.dumps(self.cfg))
+        except OSError:
+            pass
 
     # updates ----------------------------------------------------------
     def look(self):
@@ -611,6 +763,10 @@ class App:
         if not self.updated:
             threading.Thread(target=work, daemon=True).start()
             self.root.after(6 * 3600 * 1000, self.look)
+
+    def dismiss(self):
+        self.notice.pack_forget()
+        self.flag(None)
 
     def update(self):
         if self.worker:
@@ -635,7 +791,8 @@ class App:
         except Exception as e:
             self.events.put(("error", f"Could not load Parakeet: {e}"))
 
-    def refresh(self):
+    def inputs(self):
+        """Fill the sound input list. Runs each time the list is opened."""
         if not self.worker:       # never rescan while a stream is open
             try:
                 names = [n for n, _ in list_inputs()]
@@ -645,155 +802,17 @@ class App:
             self.input["values"] = names
             want = self.input.get() or self.cfg.get("input", "")
             self.input.set(want if want in names else (names[0] if names else ""))
-        self.mons = monitors() or [(0, 0, self.root.winfo_screenwidth(),
-                                    self.root.winfo_screenheight())]
-        labels = [f"Screen {i + 1}{' (main)' if i == 0 else ''} - {m[2]}x{m[3]}"
-                  for i, m in enumerate(self.mons)]
-        self.screen["values"] = labels
-        i = self.cfg.get("screen", len(labels) - 1)
-        self.screen.current(i if 0 <= i < len(labels) else len(labels) - 1)
+        self.input.bind("<<ComboboxSelected>>", lambda _e: self.restart())
+
+    def set_channel(self, name):
+        self.channel = name
+        self.style()
+        self.restart()
 
     def set_live(self):
         if self.engine:
             self.engine.live = self.live.get()
-
-    def save(self):
-        self.cfg = dict(input=self.input.get(), channel=self.channel.get(),
-                        screen=self.screen.current(), size=self.size.get(),
-                        live=self.live.get(), theme=self.theme,
-                        font=self.font, weight=self.weight)
-        try:
-            SETTINGS.write_text(json.dumps(self.cfg))
-        except OSError:
-            pass
-
-    # caption window ---------------------------------------------------
-    def open_caption(self):
-        if self.cap:
-            self.cap.destroy()
-        tk = self.tk
-        x, y, w, h = self.mons[self.screen.current()]
-        c = self.cap = tk.Toplevel(self.root)
-        c.title("Captions")
-        c.overrideredirect(True)
-        c.geometry(f"{w}x{h}+{x}+{y}")
-        self.top = tk.Frame(c)
-        self.top.pack(side="top", fill="x")
-        self.tops = []
-        for sign, cmd in (("\u2715", self.stop), ("\u2013", self.hide),
-                          ("\u2630", lambda: self.sidebar(not self.side.winfo_ismapped()))):
-            b = tk.Button(self.top, text=sign, command=cmd, font=("Segoe UI", 16), bd=0,
-                          highlightthickness=0, width=3, pady=2, takefocus=0)
-            b.pack(side="right", padx=2, pady=2)
-            self.tops.append(b)
-        self.build_side(c)
-        self.caps = CaptionText(tk, c, (int(w * 0.04), int(h * 0.04)))
-        self.caps.frame.pack(side="left", fill="both", expand=True)
-        c.bind("<Escape>", lambda _e: self.hide())
-        c.bind("<Prior>", lambda _e: self.caps.page(-1))
-        c.bind("<Next>", lambda _e: self.caps.page(1))
-        self.sidebar(False)
-        self.style()
-
-    def build_side(self, c):
-        """The collapsible sidebar on the caption screen."""
-        tk = self.tk
-        s = self.side = tk.Frame(c, bg="#1f2937", width=290, padx=18, pady=14)
-        s.pack_propagate(False)
-
-        def label(text):
-            tk.Label(s, text=text, bg="#1f2937", fg="#cbd5e1", anchor="w",
-                     font=("Segoe UI", 12)).pack(fill="x", pady=(14, 4))
-
-        def button(parent, text, cmd, bg="#374151", fg="white", **pack):
-            b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, bd=0, pady=8,
-                          activebackground="#4b5563", activeforeground="white",
-                          font=("Segoe UI", 13, "bold"))
-            b.pack(**(pack or dict(fill="x", pady=4)))
-            return b
-
-        button(s, "Close sidebar  \u00bb", lambda: self.sidebar(False))
-        label("Text size")
-        row = tk.Frame(s, bg="#1f2937")
-        row.pack(fill="x")
-        side = dict(side="left", fill="x", expand=True)
-        button(row, "A \u2212", lambda: self.resize(-1), **side)
-        tk.Label(row, textvariable=self.size, bg="#1f2937", fg="white", width=5,
-                 font=("Segoe UI", 14, "bold")).pack(side="left")
-        button(row, "A +", lambda: self.resize(1), **side)
-        label("Colors")
-        for pair in (("soft dark", "soft light"), ("dark", "light")):
-            row = tk.Frame(s, bg="#1f2937")
-            row.pack(fill="x", pady=2)
-            for name in pair:
-                words = "Soft" if name.startswith("soft") else "Bright"
-                button(row, words, lambda n=name: self.set_look(theme=n), *THEMES[name],
-                       side="left", fill="x", expand=True, padx=2)
-        label("Letters")
-        row = tk.Frame(s, bg="#1f2937")
-        row.pack(fill="x")
-        self.weight_b = {w: button(row, w, lambda w=w: self.set_look(weight=w), side="left",
-                                   fill="x", expand=True, padx=2) for w in WEIGHTS}
-        self.font_b = button(s, "", lambda: self.set_look(
-            font=FONTS[(FONTS.index(self.font) + 1) % len(FONTS)]))
-        label("Captions")
-        self.pause_b = button(s, "Pause", self.pause)
-        button(s, "Clear screen", self.clear)
-
-    def sidebar(self, show):
-        if show:
-            self.side.pack(side="right", fill="y", before=self.caps.frame)
-        else:
-            self.side.pack_forget()
-        self.cap.after(30, lambda: self.caps.following and self.caps.text.see("end"))
-
-    def resize(self, way):
-        now = self.size.get()
-        step = 2 if now + way <= 40 else 5     # finer steps for small text
-        self.size.set(max(12, min(140, now + way * step)))
-        self.style()
         self.save()
-
-    def set_look(self, **look):
-        """theme, font or weight, from the sidebar buttons."""
-        for k, v in look.items():
-            setattr(self, k, v)
-        self.style()
-        self.save()
-
-    def style(self):
-        if self.cap:
-            self.caps.style(self.size.get(), self.theme, self.font, self.weight)
-            self.font_b["text"] = f"Font: {self.font}"
-            for w, b in self.weight_b.items():
-                b["bg"] = "#2563eb" if w == self.weight else "#374151"
-            bg, fg = THEMES[self.theme]
-            self.top.configure(bg=bg)
-            for b in self.tops:
-                red = b is self.tops[0]
-                b.configure(bg=bg, fg=fg, activebackground="#b91c1c" if red else "#6b7280",
-                            activeforeground="white")
-
-    def hide(self):
-        """Close the caption screen but keep transcribing."""
-        self.cap.withdraw()
-        self.reopen["state"] = "normal"
-        self.root.deiconify()
-        self.root.lift()
-
-    def unhide(self):
-        if self.cap:
-            self.cap.deiconify()
-            self.cap.lift()
-        self.reopen["state"] = "disabled"
-
-    def show(self, kind, text):
-        if self.cap:
-            self.caps.show(kind, text)
-
-    def clear(self):
-        if self.cap:
-            self.caps.clear()
 
     # transcript -------------------------------------------------------
     @staticmethod
@@ -819,7 +838,13 @@ class App:
 
     # start / stop -----------------------------------------------------
     def toggle(self):
-        self.stop() if (self.worker or self.cap) else self.start()
+        if self.worker:
+            self.again = False
+            self.worker.stop_flag.set()
+            self.go["state"] = "disabled"
+            self.status["text"] = "Stopping..."
+        else:
+            self.start()
 
     def test_file(self):
         p = self.filedialog.askopenfilename(
@@ -830,67 +855,44 @@ class App:
 
     def start(self, wav=None):
         if not wav and not self.input.get():
-            self.messagebox.showinfo("Church Captions",
-                                     "No sound input found. Plug in the soundboard "
-                                     "interface and press Refresh.")
+            self.status["text"] = "No sound input found. Plug in the soundboard interface, " \
+                                  "then open the sound input list."
             return
-        self.save()
-        self.transcript = None
+        if wav or self.wav:                   # keep tests out of the real transcript
+            self.transcript = None
         self.wav = wav
-        self.open_caption()
         self.listen()
+        self.sidebar(False)                   # give the captions the whole window
 
     def listen(self):
+        self.save()
         self.engine.fixes = load_fixes()
         self.engine.live = self.live.get()
-        self.closing = False
-        self.worker = Worker(self.engine, self.events, self.input.get(),
-                             self.channel.get(), self.wav)
+        self.again = False
+        self.worker = Worker(self.engine, self.events, self.input.get(), self.channel, self.wav)
         self.worker.start()
         keep_awake(True)
-        self.go["text"] = "Stop captions"
+        self.go.configure(text="Stop captions", bg="#b91c1c", state="normal")
         self.test["state"] = "disabled"
-        self.pause_b.configure(text="Pause", state="normal")
 
-    def pause(self):
-        """Stop listening but leave the words on screen; press again to carry on."""
-        if self.worker:
-            self.pause_b["state"] = "disabled"
+    def restart(self):
+        """Use a newly picked input or channel right away."""
+        self.save()
+        if self.worker and not self.wav:
+            self.again = True
             self.worker.stop_flag.set()
-        else:
-            self.wav = None                   # after a test recording, go live
-            if self.input.get():
-                self.listen()
-
-    def stop(self):
-        self.closing = True
-        if self.worker:
-            self.worker.stop_flag.set()
-            self.go["state"] = "disabled"
-            self.status["text"] = "Stopping..."
-        else:
-            self.close_caption()
-            self.status["text"] = "Stopped."
-
-    def close_caption(self):
-        if self.cap:
-            self.cap.destroy()
-            self.cap = None
-        self.reopen["state"] = "disabled"
-        self.go.configure(text="Start captions", state="normal")
-        self.test["state"] = "normal"
 
     def stopped(self):
+        asked = self.worker.stop_flag.is_set()
         self.worker = None
+        if self.again:
+            self.listen()
+            return
         keep_awake(False)
-        if self.closing:
-            self.close_caption()
-            done = "Stopped."
-        else:
-            self.pause_b.configure(text="Resume", state="normal")
-            done = "Recording finished." if self.wav else "Paused."
+        self.go.configure(text="Start captions", bg="#15803d", state="normal")
+        self.test["state"] = "normal"
         if not self.status["text"].startswith("Error"):
-            self.status["text"] = done
+            self.status["text"] = "Stopped." if asked else "Recording finished."
 
     def poll(self):
         latest = None         # only the newest in-progress text matters
@@ -901,22 +903,26 @@ class App:
                     latest = val
                 elif kind == "final":
                     latest = None
-                    self.show("final", val)
+                    self.caps.show("final", val)
                     if val:
                         self.write(val)
                 elif kind == "status":
                     self.status["text"] = val
+                    self.flag("#b91c1c" if "problem" in val else None)
                 elif kind == "error":
                     self.status["text"] = "Error: " + val
+                    self.flag("#b91c1c")
                 elif kind == "newer":
                     self.news["text"] = f"Version {val} is available."
-                    self.notice.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+                    self.notice.pack(fill="x", pady=4, before=self.go)
+                    if not self.alert:
+                        self.flag("#2563eb")
                 elif kind == "updated":
                     changed, words = val
+                    self.up["state"] = "normal"
                     if changed:
                         self.updated = True
-                        self.notice.grid_remove()
-                    self.up["state"] = "normal"
+                        self.dismiss()
                     if self.engine:
                         self.go["state"] = self.test["state"] = "normal"
                     self.status["text"] = words + (
@@ -929,10 +935,10 @@ class App:
         except queue.Empty:
             pass
         if latest is not None:
-            self.show("partial", latest)
+            self.caps.show("partial", latest)
         lv = self.worker.level if self.worker else 0.0
         db = 20 * np.log10(max(lv, 1e-4))
-        self.meter.coords(self.bar, 0, 0, int(320 * max(0, min(1, (db + 60) / 60))), 18)
+        self.meter.coords(self.bar, 0, 0, int(288 * max(0, min(1, (db + 60) / 60))), 12)
         self.meter.itemconfigure(self.bar, fill="#e33" if lv > 0.98 else "#3c3")
         self.root.after(60, self.poll)
 
