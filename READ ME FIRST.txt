@@ -34,6 +34,17 @@ USE IT (no internet needed)
    F11 fills the screen with no title bar; Esc brings it back.
 6. Scroll up any time to read earlier text. "Jump to live" goes back.
 
+FIXING MISTAKES DURING THE SERVICE
+On this computer: double-click the wrong words, fix them and press Enter.
+On another computer on the same Wi-Fi:
+1. In the sidebar, press Edit from another computer. The first time, Windows
+   asks about the firewall. Choose Allow.
+2. On the other computer, open the address shown in any web browser and enter
+   the PIN. Nothing needs to be installed.
+3. Click a line, fix it and press Enter. Everyone gets the fix right away.
+A line can be fixed once its phrase is finished. "Always fix it" makes the
+program correct that word by itself from then on. Undo that in "word fixes.txt".
+
 TEST FIRST
 "Test with a recording" runs a WAV, MP3 or FLAC file at normal speed.
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SOURCE = "https://raw.githubusercontent.com/baercat01-cmd/church-captions/main/"
-ALLOWED = re.compile(r"(captions|compare|updater)\.py|icon\.ico")
+ALLOWED = re.compile(r"[a-z_]+\.py|icon\.ico")
 
 
 def installed():

@@ -6,10 +6,13 @@ Nothing here uses the internet.
 import ctypes
 import datetime as dt
 import difflib
+import http.server
 import json
 import os
 import queue
 import re
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -362,6 +365,298 @@ class Worker(threading.Thread):
                 time.sleep(0.05)
 
 
+# ---------------------------------------------------------------- shared editing
+
+def one_change(old, new):
+    """If an edit swapped just one word or name, return (wrong, right)."""
+    a, b = old.split(), new.split()
+    ops = [o for o in difflib.SequenceMatcher(None, a, b, False).get_opcodes() if o[0] != "equal"]
+    if len(ops) != 1 or ops[0][0] != "replace":
+        return None
+    _, i1, i2, j1, j2 = ops[0]
+    strip = " .,?!;:\"()"
+    wrong, right = " ".join(a[i1:i2]).strip(strip), " ".join(b[j1:j2]).strip(strip)
+    if not wrong or not right or wrong == right or "=" in wrong + right:
+        return None
+    return (wrong, right) if i2 - i1 <= 3 and j2 - j1 <= 3 else None
+
+
+def add_fix(wrong, right):
+    """Remember a correction, so the program makes it by itself from now on."""
+    wrong, right = " ".join(wrong.split()), " ".join(right.split())
+    if not wrong or not right or len(wrong + right) > 120 or "=" in wrong + right \
+            or wrong.startswith("#"):
+        return False
+    try:
+        old = FIXES.read_text(encoding="utf-8-sig")
+    except OSError:
+        old = ""
+    keep = [ln for ln in old.splitlines()
+            if ln.lstrip().startswith("#") or ln.split("=")[0].strip().lower() != wrong.lower()]
+    FIXES.write_text("\n".join([*keep, f"{wrong} = {right}"]) + "\n", encoding="utf-8")
+    return True
+
+
+class Doc:
+    """Every finished line, shared by this window and the other computers."""
+
+    def __init__(self, changed=lambda line: None):
+        self.cond = threading.Condition()
+        self.changed = changed
+        self.rev = 0
+        self.epoch = secrets.token_hex(4)
+        self.lines, self.live, self.busy = [], "", {}
+
+    def _bump(self):
+        self.rev += 1
+        self.cond.notify_all()
+        return self.rev
+
+    def clear(self):
+        with self.cond:
+            self.epoch = secrets.token_hex(4)
+            self.lines, self.live, self.busy = [], "", {}
+            self._bump()
+
+    def add(self, text, gap):
+        with self.cond:
+            self.live = ""
+            line = dict(id=len(self.lines), text=text, gap=gap, by="",
+                        at=f"{dt.datetime.now():%H:%M:%S}", rev=self._bump())
+            self.lines.append(line)
+            return line["id"]
+
+    def set_live(self, text):
+        with self.cond:
+            if text != self.live:
+                self.live = text
+                self._bump()
+
+    def _other(self, i, who):
+        name, key, until = self.busy.get(i, ("", None, 0))
+        return name if key != who[1] and until > time.monotonic() else ""
+
+    def hold(self, i, who, on=True):
+        """Claim a line while it is being fixed. who is (name, private key)."""
+        with self.cond:
+            if not 0 <= i < len(self.lines):
+                return "That line isn't there any more."
+            other = self._other(i, who)
+            if other:
+                return f"{other} is fixing this line."
+            had = i in self.busy
+            if on:
+                self.busy[i] = (who[0], who[1], time.monotonic() + 20)
+            else:
+                self.busy.pop(i, None)
+            if had != on:
+                self._bump()
+            return ""
+
+    def edit(self, i, text, base, who):
+        """Returns (problem, suggested always-fix)."""
+        text = " ".join(text.split())[:2000]
+        with self.cond:
+            if not 0 <= i < len(self.lines):
+                return "That line isn't there any more.", None
+            line = self.lines[i]
+            if self._other(i, who):
+                return f"{self._other(i, who)} is fixing this line.", None
+            if line["rev"] != base:
+                return "Someone else just changed this line. Here is the newest version.", None
+            self.busy.pop(i, None)
+            old = line["text"]
+            line.update(text=text, by=who[0], rev=self._bump())
+            copy = dict(line)
+        if text != old:
+            self.changed(copy)
+        return "", one_change(old, text)
+
+    def since(self, rev, epoch, wait=20):
+        with self.cond:
+            if epoch == self.epoch:
+                self.cond.wait_for(lambda: self.rev > rev or self.epoch != epoch, wait)
+            now = time.monotonic()
+            fresh = epoch != self.epoch
+            return dict(rev=self.rev, epoch=self.epoch, reset=fresh, live=self.live,
+                        lines=[dict(ln) for ln in self.lines if fresh or ln["rev"] > rev],
+                        busy={i: b[0] for i, b in self.busy.items() if b[2] > now})
+
+
+class Share:
+    """Serves the editing page to other computers on the same network."""
+    PORT = 8765
+
+    def __init__(self, doc, pin, fixed):
+        self.doc, self.pin, self.fixed = doc, pin, fixed
+        self.people, self.misses = {}, []
+        share = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            timeout = 60
+
+            def log_message(self, *_a):
+                pass
+
+            def reply(self, code, body, kind="application/json"):
+                data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", kind + "; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "DENY")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/":
+                    self.reply(200, PAGE, "text/html")
+                else:
+                    self.close_connection = True
+                    self.reply(404, {"error": "Not found"})
+
+            def do_POST(self):
+                try:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < n <= 20000:
+                        raise ValueError
+                    d = json.loads(self.rfile.read(n))
+                    code, out = share.handle(self.path, d, self.headers.get("X-Key", ""))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    self.close_connection = True
+                    code, out = 400, {"error": "That request didn't make sense."}
+                self.reply(code, out)
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = sys.platform != "win32"
+
+            def handle_error(self, *_a):
+                pass                     # a browser closing its tab is not a problem
+
+        self.server = Server(("0.0.0.0", self.PORT), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def handle(self, path, d, key):
+        if path == "/join":
+            now = time.monotonic()
+            self.misses = [t for t in self.misses if now - t < 60]
+            if len(self.misses) >= 8:
+                return 429, {"error": "Too many wrong PINs. Wait a minute and try again."}
+            if not secrets.compare_digest(str(d["pin"]).strip().encode(), self.pin.encode()):
+                self.misses.append(now)
+                return 403, {"error": "That PIN isn't right."}
+            key = secrets.token_urlsafe(24)
+            self.people[key] = " ".join(str(d.get("name", "")).split())[:30] or "Another editor"
+            return 200, {"key": key}
+        if key not in self.people:
+            return 401, {"error": "Please join again."}
+        who = (self.people[key], key)
+        if path == "/news":
+            return 200, self.doc.since(int(d["rev"]), str(d["epoch"]))
+        if path in ("/hold", "/edit") and d["epoch"] != self.doc.epoch:
+            return 409, {"error": "A new transcript was started."}
+        if path == "/hold":
+            problem = self.doc.hold(int(d["id"]), who, bool(d["on"]))
+            return (409, {"error": problem}) if problem else (200, {})
+        if path == "/edit":
+            problem, offer = self.doc.edit(int(d["id"]), str(d["text"]), int(d["rev"]), who)
+            return (409, {"error": problem}) if problem else (200, {"offer": offer})
+        if path == "/always":
+            ok = add_fix(str(d["wrong"]), str(d["right"]))
+            if ok:
+                self.fixed()
+            return (200, {}) if ok else (400, {"error": "That can't be saved as a fix."})
+        return 404, {"error": "Not found"}
+
+    def close(self):
+        self.people.clear()
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
+        self.server.server_close()
+
+    @staticmethod
+    def address():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))       # sends nothing; just picks the network card
+            ip = s.getsockname()[0]
+        except OSError:
+            ip = "127.0.0.1"
+        finally:
+            s.close()
+        return f"http://{ip}:{Share.PORT}"
+
+
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Edit captions</title><style>
+:root{color-scheme:light}*{box-sizing:border-box}
+body{margin:0;font:18px/1.55 "Segoe UI",system-ui,sans-serif;background:#f1ece0;color:#2e2c29}
+header{position:sticky;top:0;background:#1f2937;color:#fff;padding:10px 20px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header b{font-size:17px}#state{flex:1;font-size:15px;color:#cbd5e1}#state.bad{color:#fecaca;font-weight:600}
+button{font:600 15px "Segoe UI",system-ui,sans-serif;border:0;border-radius:6px;padding:9px 14px;background:#1d4ed8;color:#fff;cursor:pointer}
+button.quiet{background:#e2dccd;color:#2e2c29}header button{background:#374151}
+button:focus-visible,.line:focus-visible,textarea:focus-visible,input:focus-visible{outline:3px solid #60a5fa;outline-offset:1px}
+main{max-width:860px;margin:0 auto;padding:16px 20px 140px}
+.line{padding:8px 12px;border-radius:6px;cursor:text;border-left:4px solid transparent;overflow-wrap:anywhere}
+.line:hover{background:#e7e0cf}.line.para{margin-top:18px}.line.mine{border-color:#1d4ed8}
+.line small{color:#6b6558;font-size:13px;margin-left:8px}.line.busy{background:#fde9b8;cursor:not-allowed}
+.line.gone{color:#6b6558;font-style:italic}#live{padding:8px 16px;color:#6b6558}
+textarea{width:100%;font:inherit;padding:8px;border:2px solid #1d4ed8;border-radius:6px;background:#fff;color:inherit;resize:vertical}
+.row{display:flex;gap:8px;margin-top:6px;align-items:center;flex-wrap:wrap}.err{color:#b91c1c;font-size:15px}
+#offer{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:3px solid #1d4ed8;padding:12px 20px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#down{position:fixed;right:24px;bottom:24px}[hidden]{display:none!important}
+#join{max-width:360px;margin:12vh auto;padding:0 20px}#join h1{font-size:26px;margin:0 0 14px}
+#join label{display:block;margin:12px 0 4px}#join input{width:100%;font:inherit;padding:10px;border:2px solid #a8a08d;border-radius:6px;background:#fff;color:inherit}
+#join button{margin-top:18px;width:100%;padding:12px}
+</style></head><body>
+<form id="join"><h1>Edit captions</h1><label for="pin">PIN from the caption program</label>
+<input id="pin" inputmode="numeric" autocomplete="off" required><label for="name">Your name</label>
+<input id="name" maxlength="30" autocomplete="off"><button>Join</button><p class="err" id="jerr" role="alert"></p></form>
+<div id="app" hidden><header><b>Captions</b><span id="state" role="status"></span><button id="save">Save a copy</button></header>
+<main><div id="lines"></div><div id="live"></div></main>
+<button id="down" hidden>Jump to live</button>
+<div id="offer" hidden><span id="otext"></span><button id="oyes">Always fix it</button><button class="quiet" id="ono">No, just this once</button></div></div>
+<script>
+const $=id=>document.getElementById(id);let key="",pin="",name="",rev=0,epoch="",lines=[],els=[],open=null,busy={},follow=true,offer=null,beat;
+const mem={get(k){try{return sessionStorage.getItem(k)||""}catch(e){return""}},set(k,v){try{sessionStorage.setItem(k,v)}catch(e){}}};
+async function call(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Key":key},body:JSON.stringify(body)});
+ const d=await r.json();if(!r.ok){const e=new Error(d.error||"Something went wrong.");e.code=r.status;throw e}return d}
+const wait=ms=>new Promise(f=>setTimeout(f,ms));
+async function join(){key=(await call("/join",{pin,name})).key}
+$("join").onsubmit=async e=>{e.preventDefault();pin=$("pin").value.trim();name=$("name").value.trim();$("jerr").textContent="";
+ try{await join();mem.set("pin",pin);mem.set("name",name);start()}catch(x){$("jerr").textContent=x.code?x.message:"Can't reach the caption program."}};
+function start(){$("join").hidden=true;$("app").hidden=false;news()}
+function say(t,bad){$("state").textContent=t;$("state").className=bad?"bad":""}
+async function news(){for(;;){try{const d=await call("/news",{rev,epoch});say("Click a line to fix it");take(d)}
+ catch(x){if(x.code===401){try{await join();continue}catch(y){if(y.code===403){location.reload();mem.set("pin","");return}}}
+ say("Lost the caption program. Trying again...",true);await wait(2000)}}}
+function take(d){if(d.reset){open=null;clearInterval(beat);lines=[];els=[];$("lines").replaceChildren()}rev=d.rev;epoch=d.epoch;busy=d.busy;
+ for(const l of d.lines){lines[l.id]=l;if(!els[l.id]){const e=els[l.id]=document.createElement("div");e.tabIndex=0;e.onclick=()=>edit(l.id);
+  e.onkeydown=k=>{if(k.target===e&&k.key==="Enter"){k.preventDefault();edit(l.id)}};$("lines").append(e)}}
+ lines.forEach((l,i)=>{if(open!==i)draw(i)});$("live").textContent=d.live;if(follow&&open===null)bottom()}
+function draw(i){const l=lines[i],e=els[i],b=open!==i&&busy[i];e.className="line"+(l.gap==="\n"?" para":"")+(b?" busy":"")+(l.by?" mine":"")+(l.text?"":" gone");
+ const n=document.createElement("small");n.textContent=b?b+" is fixing this":l.by?"fixed by "+l.by:"";e.replaceChildren(l.text||"(removed)",n)}
+function bottom(){scrollTo(0,document.body.scrollHeight)}
+async function edit(i){if(open===i)return;if(open!==null){const t=els[open].querySelector("textarea");if(t&&t.value.trim()!==lines[open].text){t.focus();return}await close(true)}
+ try{await call("/hold",{id:i,on:true,epoch})}catch(x){say(x.message,true);return}
+ open=i;const base={rev:lines[i].rev},e=els[i],t=document.createElement("textarea"),r=document.createElement("div"),s=document.createElement("button"),c=document.createElement("button"),m=document.createElement("span");
+ t.value=lines[i].text;t.rows=Math.max(2,Math.ceil(t.value.length/75));t.setAttribute("aria-label","Fix this line");r.className="row";s.textContent="Save";c.textContent="Cancel";c.className="quiet";m.className="err";r.append(s,c,m);e.className="line";e.replaceChildren(t,r);t.focus();
+ beat=setInterval(()=>call("/hold",{id:i,on:true,epoch}).catch(()=>{}),8000);
+ const save=async()=>{if(t.value.trim()===lines[i].text)return close(true);s.disabled=true;try{const d=await call("/edit",{id:i,text:t.value,rev:base.rev,epoch});
+  lines[i]={...lines[i],text:t.value.trim().replace(/\s+/g," "),by:name||"you"};close(false);if(d.offer)ask(d.offer)}
+  catch(x){s.disabled=false;m.textContent=x.code?x.message:"Not saved. Still trying to reach the caption program.";if(x.code===409&&lines[i].rev!==base.rev){base.rev=lines[i].rev;m.textContent+=' Now: "'+lines[i].text+'"'}}};
+ s.onclick=x=>{x.stopPropagation();save()};c.onclick=x=>{x.stopPropagation();close(true)};
+ t.onkeydown=k=>{if(k.key==="Enter"&&!k.shiftKey){k.preventDefault();save()}else if(k.key==="Escape")close(true)}}
+async function close(release){const i=open;if(i===null)return;open=null;clearInterval(beat);draw(i);els[i].focus({preventScroll:true});if(release)try{await call("/hold",{id:i,on:false,epoch})}catch(x){}if(follow)bottom()}
+function ask(o){offer=o;$("otext").textContent='Always change "'+o[0]+'" to "'+o[1]+'" from now on?';$("offer").hidden=false}
+$("ono").onclick=()=>{$("offer").hidden=true};$("oyes").onclick=async()=>{try{await call("/always",{wrong:offer[0],right:offer[1]});$("offer").hidden=true}catch(x){$("otext").textContent=x.message}};
+addEventListener("scroll",()=>{follow=innerHeight+scrollY>=document.body.scrollHeight-80;$("down").hidden=follow},{passive:true});$("down").onclick=()=>{follow=true;bottom()};
+$("save").onclick=()=>{const t=lines.filter(l=>l.text).map(l=>"["+l.at+"] "+l.text).join("\r\n"),a=document.createElement("a");a.href=URL.createObjectURL(new Blob([t],{type:"text/plain"}));a.download="captions.txt";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+pin=mem.get("pin");name=mem.get("name");$("name").value=name;if(pin)join().then(start,()=>{});
+</script></body></html>"""
+
+
 # ---------------------------------------------------------------- windows
 
 def monitors():
@@ -497,7 +792,8 @@ class CaptionText:
         if self.following:
             self.text.see("end")
 
-    def show(self, kind, text):
+    def show(self, kind, text, line=None):
+        """Draw a phrase. Returns (gap, text) as drawn."""
         t = self.text
         if text and self.gap is None:          # decide once per phrase how it joins on
             done = self.last[-1:] in (".", "?", "!")
@@ -512,10 +808,13 @@ class CaptionText:
             first = text.split(" ", 1)[0]      # the same sentence is carrying on
             if first.istitle() and first.lower() in SMALL:
                 text = text[0].lower() + text[1:]
+        gap = self.gap or ""
         t.configure(state="normal")
         t.delete("live", "end")
         if text:
-            t.insert("end", self.gap + text)
+            t.insert("end", gap + text)
+            if line is not None:
+                t.tag_add(f"line{line}", f"end-1c-{len(text)}c", "end-1c")
         if kind == "final":
             if text:
                 t.mark_set("live", "end-1c")
@@ -526,6 +825,39 @@ class CaptionText:
             if extra > 0 and self.following:
                 t.delete("1.0", f"{extra + 1}.0")
         t.configure(state="disabled")
+        if self.following:
+            t.see("end")
+        return gap, text
+
+    def line_at(self, event):
+        """Which finished line was clicked, or None."""
+        for tag in self.text.tag_names(f"@{event.x},{event.y}"):
+            if tag.startswith("line"):
+                return int(tag[4:])
+        return None
+
+    def fix(self, line, text):
+        """Put a person's correction on screen, marked for a moment."""
+        t, tag = self.text, f"line{line}"
+        where = t.tag_ranges(tag)
+        if not where:                          # cleared or scrolled off long ago
+            return
+        start = t.index(where[0])
+        a, b = t.get(*where[:2]).split(), text.split()
+        last = t.compare(where[1], "==", "live")
+        t.configure(state="normal")
+        t.delete(where[0], where[1])
+        t.insert(start, text or "\u200b", tag)
+        for op, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, False).get_opcodes():
+            if op in ("replace", "insert"):    # light up only the words that changed
+                at = len(" ".join(b[:j1])) + (1 if j1 else 0)
+                t.tag_add("fixed", f"{start}+{at}c", f"{start}+{at + len(' '.join(b[j1:j2]))}c")
+        if last:                               # live words go after the corrected line
+            t.mark_set("live", t.tag_ranges(tag)[1])
+            self.last = text or self.last
+        t.configure(state="disabled")
+        t.tag_configure("fixed", background="#2563eb", foreground="white")
+        t.after(2500, lambda: t.tag_remove("fixed", "1.0", "end"))
         if self.following:
             t.see("end")
 
@@ -540,7 +872,9 @@ class App:
         self.events = queue.Queue()
         self.engine = self.worker = self.transcript = self.wav = None
         self.again = self.updated = False
-        self.alert = None
+        self.alert = self.share = self.editing = None
+        self.doc = Doc(lambda line: self.events.put(("fixed", line)))
+        self.me = ("Church PC", "here")
         try:
             self.cfg = json.loads(SETTINGS.read_text())
         except (OSError, ValueError):
@@ -571,9 +905,13 @@ class App:
         r.bind("<Escape>", lambda _e: r.attributes("-fullscreen", False))
         r.bind("<Prior>", lambda _e: self.caps.page(-1))
         r.bind("<Next>", lambda _e: self.caps.page(1))
+        self.caps.text.bind("<Double-Button-1>", self.edit_line)
+        self.build_editor(r)
         self.sidebar(True)
         self.style()
         self.inputs()
+        if self.cfg.get("share"):
+            self.sharing(True)
         threading.Thread(target=self.load, daemon=True).start()
         self.look()
         r.after(50, self.poll)
@@ -679,6 +1017,9 @@ class App:
         f = row()
         button(f, "Clear screen", self.clear, share=True)
         button(f, "Transcripts", self.open_folder, share=True)
+        self.share_b = button(s, "Edit from another computer", self.flip_share)
+        self.share_t = tk.Label(s, bg="#111827", fg="white", justify="left", anchor="w",
+                                wraplength=270, padx=8, pady=6, font=("Segoe UI", 11, "bold"))
         self.test = button(s, "Test with a recording...", self.test_file)
         self.test["state"] = "disabled"
 
@@ -688,6 +1029,121 @@ class App:
             for child in w.winfo_children():
                 bind(child)
         bind(self.side)
+
+    # editing ----------------------------------------------------------
+    def build_editor(self, r):
+        """The box at the bottom for fixing a line on this computer."""
+        tk = self.tk
+        e = self.editor = tk.Frame(r, bg=self.SIDE, padx=14, pady=10)
+        self.edit_note = tk.Label(e, bg=self.SIDE, fg="#cbd5e1", anchor="w",
+                                  font=("Segoe UI", 10))
+        self.edit_note.pack(fill="x")
+        self.edit_box = tk.Text(e, height=3, wrap="word", font=("Segoe UI", 15), undo=True,
+                                bg="white", fg="black", insertbackground="black")
+        self.edit_box.pack(fill="x", pady=6)
+        self.edit_row = tk.Frame(e, bg=self.SIDE)
+        self.edit_row.pack(anchor="w")
+
+        def button(text, cmd, bg):
+            b = tk.Button(self.edit_row, text=text, command=cmd, bg=bg, fg="white", bd=0,
+                          padx=14, pady=5, font=("Segoe UI", 11, "bold"))
+            b.pack(side="left", padx=(0, 8))
+            return b
+        self.save_b = button("Save", self.edit_save, "#1d4ed8")
+        self.cancel_b = button("Cancel", self.edit_close, self.KEY)
+
+        def key(fn):
+            return lambda _e: (fn(), "break")[1]
+        self.edit_box.bind("<Return>", key(self.edit_save))
+        self.edit_box.bind("<Escape>", key(self.edit_close))
+
+    def edit_line(self, event):
+        i = self.caps.line_at(event)
+        if i is None:
+            return None
+        self.edit_close()
+        problem = self.doc.hold(i, self.me)
+        if problem:
+            self.status["text"] = problem
+            return "break"
+        line = self.doc.lines[i]
+        self.editing = (i, line["rev"])
+        self.edit_note["text"] = "Fix this line, then press Enter. Esc cancels."
+        self.edit_box.delete("1.0", "end")
+        self.edit_box.insert("1.0", line["text"])
+        self.save_b.configure(text="Save", command=self.edit_save)
+        self.cancel_b["text"] = "Cancel"
+        self.edit_box.pack(fill="x", pady=6, before=self.edit_row)
+        self.editor.pack(side="bottom", fill="x", before=self.caps.frame)
+        self.edit_box.focus_set()
+        self.keep_hold(self.editing)
+        return "break"
+
+    def keep_hold(self, which):
+        if self.editing == which and which:
+            self.doc.hold(which[0], self.me)
+            self.root.after(8000, lambda: self.keep_hold(which))
+
+    def edit_save(self):
+        if not self.editing:
+            return
+        i, rev = self.editing
+        problem, offer = self.doc.edit(i, self.edit_box.get("1.0", "end"), rev, self.me)
+        if problem:
+            line = self.doc.lines[i] if i < len(self.doc.lines) else None
+            if line:
+                self.editing = (i, line["rev"])
+                problem += f'  Now: "{line["text"]}"'
+            self.edit_note["text"] = problem
+            return
+        self.editing = None
+        if not offer:
+            self.edit_close()
+            return
+        wrong, right = offer
+        self.edit_note["text"] = f'Saved. Always change "{wrong}" to "{right}" from now on?'
+        self.edit_box.pack_forget()
+        self.save_b.configure(text="Always fix it", command=lambda: self.always(wrong, right))
+        self.cancel_b["text"] = "No, just this once"
+
+    def always(self, wrong, right):
+        if add_fix(wrong, right):
+            self.reload_fixes()
+        self.edit_close()
+
+    def reload_fixes(self):
+        if self.engine:
+            self.engine.fixes = load_fixes()
+
+    def edit_close(self):
+        if self.editing:
+            self.doc.hold(self.editing[0], self.me, False)
+            self.editing = None
+        self.editor.pack_forget()
+
+    def flip_share(self):
+        self.sharing(not self.share)
+        self.save()
+
+    def sharing(self, on):
+        if on:
+            pin = str(self.cfg.get("pin") or "")
+            if not re.fullmatch(r"\d{6}", pin):
+                pin = f"{secrets.randbelow(10 ** 6):06d}"
+            try:
+                self.share = Share(self.doc, pin, self.reload_fixes)
+            except OSError as e:
+                self.status["text"] = f"Couldn't turn on editing: {e}"
+                return
+            self.share_t["text"] = f"On the other computer, open\n{Share.address()}\nPIN: {pin}"
+            self.share_t.pack(fill="x", pady=2, after=self.share_b)
+            self.share_b.configure(text="Stop editing from others", bg="#2563eb")
+        else:
+            self.share.close()
+            self.share = None
+            self.cfg["pin"] = ""               # a new PIN next time
+            self.share_t.pack_forget()
+            self.share_b.configure(text="Edit from another computer", bg=self.KEY)
 
     def sidebar(self, show):
         if show:
@@ -743,7 +1199,8 @@ class App:
             window = f"1100x700{self.root.winfo_rootx() + 60:+d}{self.root.winfo_rooty() + 40:+d}"
         self.cfg = dict(input=self.input.get(), channel=self.channel, size=self.size.get(),
                         live=self.live.get(), theme=self.theme, font=self.font,
-                        weight=self.weight, window=window, full=full)
+                        weight=self.weight, window=window, full=full,
+                        share=bool(self.share), pin=self.share.pin if self.share else "")
         try:
             SETTINGS.write_text(json.dumps(self.cfg))
         except OSError:
@@ -826,15 +1283,42 @@ class App:
         if sys.platform == "win32":
             os.startfile(self.folder())
 
-    def write(self, text):
+    def write(self, line):
+        """Save one finished line."""
+        if not line["text"]:
+            return
         try:
             if self.transcript is None:
                 name = dt.datetime.now().strftime("%Y-%m-%d %H%M%S") + ".txt"
                 self.transcript = self.folder() / name
             with open(self.transcript, "a", encoding="utf-8") as f:
-                f.write(f"[{dt.datetime.now():%H:%M:%S}] {text}\n")
+                f.write(f"[{line['at']}] {line['text']}\n")
         except OSError as e:
             self.status["text"] = f"Captions are running, but the transcript can't be saved: {e}"
+
+    def rewrite(self):
+        """Save the whole transcript again, with the corrections in it."""
+        if self.transcript is None:
+            return
+        try:
+            new = self.transcript.with_suffix(".new")
+            with self.doc.cond:
+                text = "".join(f"[{ln['at']}] {ln['text']}\n" for ln in self.doc.lines
+                               if ln["text"])
+            new.write_text(text, encoding="utf-8")
+            new.replace(self.transcript)
+        except OSError as e:
+            self.status["text"] = f"The correction couldn't be saved to the transcript: {e}"
+
+    def finish(self, text):
+        """A phrase is done: put it on screen, share it and save it."""
+        line = len(self.doc.lines)
+        gap, text = self.caps.show("final", text, line)
+        if text:
+            self.doc.add(text, gap)
+            self.write(self.doc.lines[line])
+        else:
+            self.doc.set_live("")
 
     # start / stop -----------------------------------------------------
     def toggle(self):
@@ -860,6 +1344,9 @@ class App:
             return
         if wav or self.wav:                   # keep tests out of the real transcript
             self.transcript = None
+            self.edit_close()
+            self.doc.clear()
+            self.caps.clear()
         self.wav = wav
         self.listen()
         self.sidebar(False)                   # give the captions the whole window
@@ -903,9 +1390,10 @@ class App:
                     latest = val
                 elif kind == "final":
                     latest = None
-                    self.caps.show("final", val)
-                    if val:
-                        self.write(val)
+                    self.finish(val)
+                elif kind == "fixed":
+                    self.caps.fix(val["id"], val["text"])
+                    self.rewrite()
                 elif kind == "status":
                     self.status["text"] = val
                     self.flag("#b91c1c" if "problem" in val else None)
@@ -935,7 +1423,7 @@ class App:
         except queue.Empty:
             pass
         if latest is not None:
-            self.caps.show("partial", latest)
+            self.doc.set_live(self.caps.show("partial", latest)[1])
         lv = self.worker.level if self.worker else 0.0
         db = 20 * np.log10(max(lv, 1e-4))
         self.meter.coords(self.bar, 0, 0, int(288 * max(0, min(1, (db + 60) / 60))), 12)
@@ -951,8 +1439,10 @@ class App:
             self.worker.join(5)
             while not self.events.empty():      # keep the last words
                 kind, val = self.events.get_nowait()
-                if kind == "final" and val:
-                    self.write(val)
+                if kind == "final":
+                    self.finish(val)
+                elif kind == "fixed":
+                    self.rewrite()
         self.save()
         self.root.destroy()
 

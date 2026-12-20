@@ -1,10 +1,10 @@
 {
-  "version": 7,
-  "notes": "Everything is now in one window, with all the controls in the sidebar.",
+  "version": 8,
+  "notes": "Fix mistakes live, here or from another computer on the same Wi-Fi.",
   "files": {
-    "captions.py": "844ff899e2a757799b9b7bafcf5891999ab357e27d6022816fd98632804ac860",
+    "captions.py": "d3f85d039b0ea9b8b5082f2d6f3ddfefa3f11da13b4e3b220d7f77add7706d35",
     "compare.py": "833126477a010d47b936d60655dce58dfd6a543f79198664a36e31e3de5f2d29",
-    "updater.py": "97871274b63c286e3b5bfe856ef4e4aab1c79635be632bf4e5e2d0d4ecd26a6b",
+    "updater.py": "5b1271bebd42833b85e58d9ea5b3346d2a48c056e9ad537a8a695b0af65e6e72",
     "icon.ico": "1e05515e117d87546795fd87389e5d44a9151a22ee1960c5d3af31af731e60a9"
   }
 }
