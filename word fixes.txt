@@ -1,0 +1,3 @@
+# Names or words Parakeet keeps getting wrong. One per line:
+#   what it writes = what it should say
+# Save this file, then stop and start captions. Lines starting with # are ignored.

@@ -1,0 +1,48 @@
+CHURCH CAPTIONS
+
+INSTALL (once, with the internet on)
+1. Install Python 3.13 (64-bit) with the default options:
+   https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe
+2. Right-click the zip and choose Extract All.
+3. In the extracted folder, click the address bar, type  py -3.13 install.py
+   and press Enter. Wait for DONE.
+   It downloads about 500 MB and needs about 2.5 GB of free space.
+   If the connection drops, run install.py again and it continues.
+
+UPDATE
+When a new version is out, a blue notice appears in the Church Captions window
+(it needs the internet to see it). Press Update now, or Later to skip it.
+Do it during the week, not right before a service. The files it replaced are
+kept in "previous version" in %LOCALAPPDATA%\ChurchCaptions.
+To update from a zip instead, extract it and double-click install.py.
+
+ADD WHISPER (optional)
+Double-click install_whisper.py. It downloads about 3 GB, then puts
+"Captions Side by Side" on the desktop. Add names to "church words.txt" in
+%LOCALAPPDATA%\ChurchCaptions to help Whisper recognize them.
+
+USE IT (no internet needed)
+1. Plug in the soundboard interface and the caption monitor.
+   In Windows display settings, choose "Extend these displays".
+2. Open Church Captions from the desktop.
+3. Pick the sound input and the caption screen, then Start captions.
+   The level bar should move when someone talks, without turning red.
+4. The button in the top right corner of the caption screen opens the sidebar:
+   text size, colors, pause, Hide (keeps running) and Exit (stops).
+   Esc also hides the captions. "Show captions" brings them back.
+5. Scroll up any time to read earlier text. "Jump to live" goes back.
+
+TEST FIRST
+"Test with a recording" runs a WAV, MP3 or FLAC file at normal speed.
+
+IF SOMETHING IS WRONG
+- Level bar moves but no words: try Channel = Left, then Right.
+- Level bar doesn't move: pick another sound input, press Refresh, and check
+  Windows Settings > Privacy > Microphone allows desktop apps.
+- A name is always wrong: add it to "word fixes.txt" in the folder
+  %LOCALAPPDATA%\ChurchCaptions  (paste that into File Explorer).
+
+Transcripts are saved in Documents > Church Captions.
+Captions are not perfect. Watch them during the first few services.
+
+Speech model: NVIDIA Parakeet TDT 0.6B v2 (CC-BY-4.0), run with sherpa-onnx.

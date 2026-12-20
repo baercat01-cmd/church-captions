@@ -1,0 +1,10 @@
+{
+  "version": 5,
+  "notes": "Updates now show a notice only when there is one.",
+  "files": {
+    "captions.py": "41785b608eeca3af7a4b6c4531aa06a6cad67909102ec99152eb8945b14878de",
+    "compare.py": "833126477a010d47b936d60655dce58dfd6a543f79198664a36e31e3de5f2d29",
+    "updater.py": "97871274b63c286e3b5bfe856ef4e4aab1c79635be632bf4e5e2d0d4ecd26a6b",
+    "icon.ico": "1e05515e117d87546795fd87389e5d44a9151a22ee1960c5d3af31af731e60a9"
+  }
+}

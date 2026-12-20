@@ -1,0 +1,3 @@
+# Names and church terms for Whisper to listen for, one per line.
+# For example, the pastor's name. Keep it under about 40 entries.
+# Lines starting with # are ignored. Save, then stop and start captions.
