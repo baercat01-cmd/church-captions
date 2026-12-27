@@ -48,16 +48,9 @@ sign in, and pick a folder inside it. OneDrive works the same way. You can add m
 than one. New transcripts and corrections are copied about once a minute, and again
 when you pause or close. If the internet is off, they go online once it is back.
 
-SONGS
-Captions can't follow singing well, so show the real words instead.
-1. In the sidebar under Songs, press Add song. Type or paste the words, with an
-   empty line between verses, and save.
-2. When the song starts, pick it and press Show lyrics. Use Next and Previous,
-   or the arrow keys. Captions wait while it shows.
-3. Press Back to captions when people start talking again.
-With no song picked, the screen just says Singing.
-Songs are text files in Documents > Church Captions > Songs. Copy that folder to
-put the same songs on another computer.
+SINGING
+When people sing or music plays, the captions say Singing (or Music) and wait. They
+start again by themselves when someone talks. Turn this off under Speech in the sidebar.
 
 A NEW PAGE FOR EACH SERVICE
 When the program opens, and whenever you press New page in the sidebar, it asks who
@@ -89,4 +82,5 @@ a "corrections" file beside the transcript lists what was heard and the fix.
 Captions are not perfect. Watch them during the first few services.
 
 Speech model: NVIDIA Parakeet TDT 0.6B v2 (CC-BY-4.0), run with sherpa-onnx.
+Singing detection: CED tiny, github.com/RicherMans/CED (Apache-2.0).
 Voice matching: WeSpeaker ResNet34-LM, trained on VoxCeleb (CC-BY-4.0).

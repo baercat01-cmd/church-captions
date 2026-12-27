@@ -24,6 +24,7 @@ import numpy as np
 import sherpa_onnx
 
 import figures
+import singing
 import voices
 
 HERE = Path(__file__).resolve().parent
@@ -170,6 +171,12 @@ class Engine:
         self.fresh = True     # this phrase hasn't been announced yet
         self.sentence = True  # the last phrase finished its sentence
         self.voices.ready()
+
+    def drop(self):
+        """Forget the phrase being written, and take it off the screen."""
+        if not self.fresh:
+            self.emit("final", "")
+        self.reset()
 
     def _open(self, audio):
         """Announce a phrase, with what is needed to tell if a paragraph starts here."""
@@ -360,19 +367,32 @@ class Worker(threading.Thread):
         self.q = queue.Queue()
         self.stop_flag = threading.Event()
         self.level = 0.0
-        self.hold = None          # what to note while singing, so it isn't captioned
-        self.held = False
+        self.detect = True        # write Singing instead of guessing at the words
+        self.music = singing.Listener()
+        self.kept, self.song, self.said = [], False, ""
 
     def hear(self, x):
         """Pass sound on to the engine, unless there is singing."""
-        if self.hold and not self.held:
-            self.engine.flush()                # finish what was being said
-            self.ui.put(("phrase", (99.0, False)))
-            self.ui.put(("final", self.hold))
-        elif self.held and not self.hold:
-            self.engine.reset()
-        self.held = bool(self.hold)
-        if not self.held:
+        state = self.music.hear(x) if self.detect else "talk"
+        if state == "song":
+            if not self.song:
+                self.song, self.kept, self.said = True, [], ""
+                self.engine.drop()             # the few words guessed from the first notes
+            what = "\u266a Singing \u266a" if self.music.sung else "\u266a Music \u266a"
+            if what != self.said and "Singing" not in self.said:
+                self.said = what
+                self.ui.put(("phrase", (99.0, False)))
+                self.ui.put(("final", what))
+        elif state == "maybe":                 # hold it back until we know
+            self.kept.append(x)
+        else:
+            if self.song:                      # talking again: go back to where it started
+                self.song = False
+                self.engine.reset()
+                x = self.music.last[-int(2.5 * RATE):] if self.detect else x
+            elif self.kept:
+                x = np.concatenate([*self.kept, x])
+            self.kept = []
             self.engine.feed(x)
 
     def mono(self, data):
@@ -387,6 +407,7 @@ class Worker(threading.Thread):
     def run(self):
         try:
             self.engine.reset()
+            self.music.ready()
             self.run_file() if self.wav else self.run_live()
             self.engine.flush()
         except Exception as e:                      # show it, never die silently
@@ -1234,50 +1255,14 @@ def copy_new(source, target, done, renamed=()):
     return done
 
 
-class Songs:
-    """Words of songs, one text file each, with an empty line between verses."""
-
-    def __init__(self, folder):
-        self.folder = folder / "Songs"
-
-    def names(self):
-        try:
-            return sorted((f.stem for f in self.folder.glob("*.txt")), key=str.lower)
-        except OSError:
-            return []
-
-    def read(self, name):
-        raw = (self.folder / f"{name}.txt").read_bytes()
-        try:
-            return raw.decode("utf-8-sig")
-        except UnicodeDecodeError:             # saved by an older Windows program
-            return raw.decode("cp1252", "replace")
-
-    def verses(self, name):
-        parts = re.split(r"\n[ \t]*\n", self.read(name).replace("\r\n", "\n").replace("\r", "\n"))
-        return [v.strip() for v in parts if v.strip()]
-
-    def save(self, name, words, old=None):
-        """Returns the name it was saved under."""
-        name = file_safe(name)
-        if not name or not words.strip():
-            raise ValueError("Give the song a name and its words.")
-        if name != old and (self.folder / f"{name}.txt").exists():
-            raise ValueError("There is already a song with that name.")
-        self.folder.mkdir(parents=True, exist_ok=True)
-        (self.folder / f"{name}.txt").write_text(words.strip() + "\n", encoding="utf-8")
-        if old and name.lower() != old.lower():
-            (self.folder / f"{old}.txt").unlink(missing_ok=True)
-        return name
-
-
 class App:
     """One window: the captions, with every control in the sidebar."""
-    BG, CARD, KEY, HOVER = "#13161b", "#1c2027", "#2b313b", "#3a4250"
-    INK, DIM, BLUE = "#e8eaee", "#949dab", "#2563eb"
+    BG, CARD, KEY, HOVER = "#0f1217", "#1a1f27", "#2a313c", "#384252"
+    INK, DIM, BLUE = "#e8eaee", "#8b95a5", "#2563eb"
     GREEN, RED = "#15803d", "#b91c1c"
-    W, PAD = 360, 16
-    ROOM = W - 4 * PAD        # width inside a section
+    LIT = {KEY: HOVER, BG: CARD, GREEN: "#1a9447", RED: "#d12f2f", BLUE: "#3b76f2",
+           "#1d4ed8": "#3565e0", "white": "#e3e9f5"}
+    PAD = 16
 
     def __init__(self, tk, ttk, filedialog, messagebox):
         self.tk, self.messagebox, self.filedialog = tk, messagebox, filedialog
@@ -1286,8 +1271,8 @@ class App:
         self.engines = {}
         self.again = self.updated = False
         self.why = ""
-        self.alert = self.share = self.later = self.hold = None
-        self.verses, self.go_on, self.again_after = [], False, False
+        self.alert = self.share = self.later = None
+        self.go_on = self.again_after = False
         self.doc = Doc(lambda line: self.events.put(("fixed", line)))
         self.me = ("Church PC", "here")
         self.typed, self.before, self.undos, self.offers = 0.0, {}, [], []
@@ -1313,12 +1298,17 @@ class App:
             return self.cfg.get(key) if self.cfg.get(key) in allowed else default
 
         r = self.root = tk.Tk()
+        import look
+        self.look_ = look
+        self.W = int(360 * max(1.0, r.winfo_fpixels("1i") / 96))
+        self.ROOM = self.W - 4 * self.PAD      # width inside a section
         r.title(f"Church Captions {version()}")
         dress(r, "ChurchCaptions.Main")
         r.minsize(640, 400)
         r.protocol("WM_DELETE_WINDOW", self.quit)
         self.size = tk.IntVar(value=self.cfg.get("size", 48))
         self.live = bool(self.cfg.get("live", True))
+        self.detect = bool(self.cfg.get("detect", True))
         self.input = tk.StringVar(value=self.cfg.get("input", ""))
         self.theme = pick("theme", THEMES, "soft dark")
         self.font = pick("font", FONTS, FONTS[0])
@@ -1340,7 +1330,6 @@ class App:
         self.hold_b.place(relx=1.0, rely=1.0, x=-14, y=-12, anchor="se")
         self.hold_b.configure(width=9)
         self.build_offer(r)
-        self.build_song()
         self.build_page()
         self.tab = tk.Button(r, text="\u2630", font=("Segoe UI", 16), bd=0, width=3,
                              highlightthickness=0, takefocus=0,
@@ -1355,8 +1344,8 @@ class App:
         t.bind("<Escape>", lambda _e: self.done_editing())
         r.bind("<F11>", lambda _e: r.attributes("-fullscreen", not r.attributes("-fullscreen")))
         r.bind("<Escape>", lambda _e: r.attributes("-fullscreen", False))
-        for key, way in (("<Prior>", -1), ("<Next>", 1), ("<Left>", -1), ("<Right>", 1)):
-            r.bind(key, lambda e, way=way: self.turn(e, way))
+        for key, way in (("<Prior>", -1), ("<Next>", 1)):
+            r.bind(key, lambda e, way=way: e.widget not in (t, self.page_n) and self.caps.page(way))
         self.sidebar(True)
         self.style()
         self.inputs()
@@ -1391,69 +1380,50 @@ class App:
 
     # sidebar ----------------------------------------------------------
     def key(self, parent, text, cmd, bg=None, fg=None, size=10, bold=False, **pack):
-        """A flat button that lights up under the mouse."""
+        """A rounded button that lights up under the mouse."""
         bg = bg or self.KEY
-        b = self.tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg or self.INK, bd=0,
-                           highlightthickness=0, relief="flat", takefocus=0, cursor="hand2",
-                           activebackground=self.HOVER, activeforeground="white",
-                           disabledforeground="#7d8590", padx=8, pady=6,
-                           font=("Segoe UI", size, "bold" if bold else "normal"))
+        b = self.look_.Btn(parent, text, cmd, bg, fg or self.INK, self.LIT.get(bg),
+                           ("Segoe UI", size, "bold" if bold else "normal"))
         if "column" in pack:
             b.grid(row=0, sticky="nsew", **pack)
         else:
             b.pack(**(pack or dict(fill="x")))
-        b.base = bg
-        b.bind("<Enter>", lambda _e: b["state"] != "disabled" and b.base == self.KEY
-               and b.configure(bg=self.HOVER))
-        b.bind("<Leave>", lambda _e: b.configure(bg=b.base))
         return b
 
     def paint(self, b, bg, fg=None):
-        b.base = bg
+        b.hover = self.LIT.get(bg)
         b.configure(bg=bg, fg=fg or self.INK)
 
     def choices(self, parent, names, cmd):
-        """Buttons joined in a strip, where one is picked."""
-        f = self.tk.Frame(parent, bg=self.KEY)
-        f.pack(fill="x")
-        out = {}
-        for i, n in enumerate(names):
-            f.columnconfigure(i, weight=1, uniform="x")
-            out[n] = self.key(f, n, lambda n=n: cmd(n), column=i)
-        return out
+        """A strip of names, where one is picked."""
+        c = self.look_.Choices(parent, names, cmd, self.KEY, self.BLUE, self.HOVER)
+        c.pack(fill="x")
+        return c
 
-    def switch(self, parent, text, get, flip):
+    def switch(self, parent, text, get, flip, top=0):
         """An on/off switch with its label."""
         f = self.tk.Frame(parent, bg=self.CARD, cursor="hand2")
-        f.pack(fill="x")
-        self.tk.Label(f, text=text, bg=self.CARD, fg=self.INK, anchor="w",
-                      font=("Segoe UI", 10)).pack(side="left")
-        c = self.tk.Canvas(f, width=40, height=20, bg=self.KEY, highlightthickness=0)
+        f.pack(fill="x", pady=(top, 0))
+        c = self.look_.Switch(f, self.BLUE)
         c.pack(side="right")
-        knob = c.create_rectangle(3, 3, 17, 17, fill=self.INK, width=0)
+        self.tk.Label(f, text=text, bg=self.CARD, fg=self.INK, anchor="w", justify="left",
+                      wraplength=self.ROOM - 60, font=("Segoe UI", 10)).pack(side="left")
 
         def draw():
-            on = get()
-            c.configure(bg=self.BLUE if on else "#4b5563")
-            c.coords(knob, *((23, 3, 37, 17) if on else (3, 3, 17, 17)))
-        for w in (f, c, *f.winfo_children()):
+            c.show(get())
+        for w in (f, *f.winfo_children()):
             w.bind("<Button-1>", lambda _e: (flip(), draw()))
         draw()
         return draw
 
     def menu(self, parent, var=None, fill=None):
         """A drop-down list. fill() is called each time it opens."""
-        m = self.tk.Menubutton(parent, textvariable=var, anchor="w", bg=self.KEY, fg=self.INK,
-                               bd=0, highlightthickness=0, relief="flat", padx=10, pady=6,
-                               activebackground=self.HOVER, activeforeground="white",
-                               cursor="hand2", font=("Segoe UI", 10))
-        arrow = self.tk.Label(m, text="\u25be", bg=self.KEY, fg=self.DIM)
-        arrow.place(relx=1.0, rely=0.5, x=-8, anchor="e")
-        arrow.bind("<Button-1>", lambda _e: m.event_generate("<Button-1>"))
+        m = self.look_.Btn(parent, "", None, self.KEY, self.INK, self.HOVER, anchor="w", var=var)
         m.list = self.tk.Menu(m, tearoff=0, bg=self.KEY, fg=self.INK, bd=0,
                               activebackground=self.BLUE, activeforeground="white",
                               font=("Segoe UI", 10), postcommand=fill)
-        m["menu"] = m.list
+        m.configure(mark="\u25be", command=lambda: m.list.tk_popup(
+            m.winfo_rootx(), m.winfo_rooty() + m.winfo_height() + 2))
         return m
 
     def build_side(self, r):
@@ -1462,103 +1432,103 @@ class App:
         self.side.pack_propagate(False)
         # The top and bottom stay put; the rest can be wheel-scrolled on a small screen.
         head = tk.Frame(self.side, bg=self.BG, padx=pad)
-        head.pack(side="top", fill="x", pady=(14, 12))
-        self.key(head, "\u2715", lambda: self.sidebar(False), self.BG, self.DIM, 11,
-                 side="right", anchor="n")
+        head.pack(side="top", fill="x", pady=(16, 14))
+        x = self.key(head, "\u2715", lambda: self.sidebar(False), self.BG, self.DIM, 11,
+                     side="right", anchor="n")
+        x.configure(padx=9, pady=5)
         tk.Label(head, text="Church Captions", bg=self.BG, fg="white", anchor="w",
-                 font=("Segoe UI", 15, "bold")).pack(fill="x")
+                 font=("Segoe UI", 16, "bold")).pack(fill="x")
         f = tk.Frame(head, bg=self.BG)
         f.pack(fill="x")
         tk.Label(f, text=f"Version {version()}", bg=self.BG, fg=self.DIM, anchor="w",
                  font=("Segoe UI", 9)).pack(side="left")
         self.check_b = self.key(f, "Check for updates", self.check, self.BG, "#7cb0ff", 9,
-                                side="left", padx=(6, 0))
-        self.check_b.configure(pady=0, padx=4)
-        tk.Frame(self.side, bg=self.KEY, height=1).pack(side="top", fill="x")
-        foot = tk.Frame(self.side, bg=self.BG, padx=pad, pady=12)
+                                side="left", padx=(4, 0))
+        self.check_b.configure(pady=2, padx=6)
+        foot = tk.Frame(self.side, bg=self.BG, padx=pad, pady=14)
         foot.pack(side="bottom", fill="x")
-        tk.Frame(self.side, bg=self.KEY, height=1).pack(side="bottom", fill="x")
         self.key(foot, "Open transcripts", self.open_folder, side="left", fill="x", expand=True,
                  padx=(0, 4))
         self.key(foot, "Clear screen", self.clear, side="left", fill="x", expand=True,
                  padx=(4, 0))
         can = tk.Canvas(self.side, bg=self.BG, highlightthickness=0, width=self.W)
         can.pack(fill="both", expand=True)
-        s = tk.Frame(can, bg=self.BG, padx=pad, pady=14)
+        s = tk.Frame(can, bg=self.BG, padx=pad)
         can.create_window(0, 0, window=s, anchor="nw", width=self.W)
-        s.bind("<Configure>", lambda _e: can.configure(scrollregion=can.bbox("all")))
+
+        def fit(_e=None):
+            can.configure(scrollregion=can.bbox("all"))
+            if s.winfo_reqheight() <= can.winfo_height():
+                can.yview_moveto(0)
+        s.bind("<Configure>", fit)
+        can.bind("<Configure>", fit)
 
         def wheel(e):
             if can.yview() != (0.0, 1.0):
                 can.yview_scroll(-1 if e.delta > 0 else 1, "units")
 
+        group, self.notes = [], {}
+
         def section(text):
-            """A heading in capitals over a panel. Returns the panel."""
-            tk.Label(s, text=text.upper(), bg=self.BG, fg=self.DIM, anchor="w",
-                     font=("Segoe UI", 9, "bold")).pack(fill="x", pady=(16, 5))
-            f = tk.Frame(s, bg=self.CARD, padx=pad, pady=12)
-            f.pack(fill="x")
-            return f
+            """A heading that opens to show what is under it."""
+            c = self.notes[text] = self.look_.Section(s, text, self.CARD, "#222934", group, pad)
+            return c.body
 
-        def label(parent, text, top=10):
-            tk.Label(parent, text=text, bg=self.CARD, fg=self.DIM, anchor="w",
-                     font=("Segoe UI", 9)).pack(fill="x", pady=(top, 3))
+        def label(parent, text, top=12):
+            tk.Label(parent, text=text, bg=self.CARD, fg=self.DIM, anchor="w", justify="left",
+                     wraplength=self.ROOM, font=("Segoe UI", 9)).pack(fill="x", pady=(top, 4))
 
-        def gap(parent, n=10):
-            tk.Frame(parent, bg=self.CARD, height=n).pack()
-
-        self.notice = tk.Frame(s, bg=self.BLUE, padx=12, pady=10)
-        self.news = tk.Label(self.notice, bg=self.BLUE, fg="white", anchor="w",
+        self.notice = tk.Frame(s, bg="#1e3a8a", padx=14, pady=12)
+        self.news = tk.Label(self.notice, bg="#1e3a8a", fg="white", anchor="w",
                              font=("Segoe UI", 10, "bold"))
         self.news.pack(fill="x", pady=(0, 8))
-        n = tk.Frame(self.notice, bg=self.BLUE)
+        n = tk.Frame(self.notice, bg="#1e3a8a")
         n.pack(fill="x")
         both = dict(side="left", fill="x", expand=True)
-        self.up = self.key(n, "Update now", self.update, "white", "#1d4ed8", bold=True, **both)
-        self.key(n, "Later", self.dismiss, "#1d4ed8", "white", **both)
+        self.up = self.key(n, "Update now", self.update, "white", "#1d4ed8", bold=True,
+                           padx=(0, 4), **both)
+        self.key(n, "Later", self.dismiss, "#1d4ed8", "white", padx=(4, 0), **both)
 
         self.go = self.key(s, "Start captions", self.toggle, self.GREEN, "white", 13, True)
-        self.go.configure(state="disabled", pady=10)
+        self.go.radius = 10
+        self.go.configure(state="disabled", pady=12)
         self.status = tk.Label(s, bg=self.BG, fg=self.DIM, anchor="w", justify="left",
                                wraplength=self.W - 2 * pad - 4, font=("Segoe UI", 10))
-        self.status.pack(fill="x", pady=(8, 0))
+        self.status.pack(fill="x", pady=(10, 6))
+        self.meter = tk.Canvas(s, height=4, width=self.W - 2 * pad, bg=self.KEY,
+                               highlightthickness=0)
+        self.meter.pack(fill="x", pady=(0, 16))
+        self.bar = self.meter.create_rectangle(0, 0, 0, 4, fill="#22c55e", width=0)
 
         c = section("Service")
         self.page_t = tk.Label(c, bg=self.CARD, fg=self.INK, anchor="w", justify="left",
                                wraplength=self.ROOM - 4, font=("Segoe UI", 10))
-        self.page_t.pack(fill="x", pady=(0, 8))
+        self.page_t.pack(fill="x", pady=(0, 10))
         f = tk.Frame(c, bg=self.CARD)
         f.pack(fill="x")
-        self.key(f, "New page", self.page_form, side="left", fill="x", expand=True, padx=(0, 3))
+        self.key(f, "New page", self.page_form, side="left", fill="x", expand=True, padx=(0, 4))
         self.key(f, "Change name", lambda: self.page_form(True), side="left", fill="x",
-                 expand=True, padx=(3, 0))
+                 expand=True, padx=(4, 0))
 
         c = section("Sound")
         label(c, "Input", 0)
         self.input_m = self.menu(c, self.input, self.inputs)
         self.input_m.pack(fill="x")
-        label(c, "Level")
-        self.meter = tk.Canvas(c, height=6, width=self.ROOM, bg=self.KEY, highlightthickness=0)
-        self.meter.pack(fill="x")
-        self.bar = self.meter.create_rectangle(0, 0, 0, 6, fill="#22c55e", width=0)
         label(c, "Channel")
         self.channel_b = self.choices(c, ("Both", "Left", "Right"), self.set_channel)
 
         c = section("Text")
         label(c, "Size", 0)
-        f = tk.Frame(c, bg=self.KEY)
+        f = tk.Frame(c, bg=self.CARD)
         f.pack(fill="x")
         for i in range(3):
             f.columnconfigure(i, weight=1, uniform="x")
-        for i, (word, way, size) in enumerate((("A", -1, 10), (None, 0, 0), ("A", 1, 16))):
+        for i, (word, way, size) in enumerate((("A\u2212", -1, 11), (None, 0, 0), ("A+", 1, 11))):
             if word:
-                b = self.key(f, word, lambda way=way: self.resize(way), size=size, bold=True,
-                             column=i)
-                b.configure(pady=2)
+                self.key(f, word, lambda way=way: self.resize(way), size=size, bold=True, column=i)
             else:
-                b = tk.Label(f, textvariable=self.size, bg=self.KEY, fg=self.INK,
-                             font=("Segoe UI", 12, "bold"))
-                b.grid(row=0, column=i, sticky="nsew")
+                tk.Label(f, textvariable=self.size, bg=self.CARD, fg=self.INK,
+                         font=("Segoe UI", 13, "bold")).grid(row=0, column=i, sticky="nsew")
         label(c, "Font")
         self.font_v = tk.StringVar(value=self.font)
         m = self.menu(c, self.font_v)
@@ -1575,26 +1545,22 @@ class App:
         self.swatch = {}
         for i, (name, (bg, fg)) in enumerate(THEMES.items()):
             f.columnconfigure(i, weight=1, uniform="x")
-            edge = self.swatch[name] = tk.Frame(f, padx=2, pady=2)
-            edge.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 3, 0 if i == 3 else 3))
-            self.key(edge, "Aa", lambda n=name: self.set_look(theme=n), bg, fg, 13)
-        label(c, "Column width (or drag the lines beside the text)")
-        self.choices(c, ("Narrow", "Medium", "Wide"), self.set_column)
-        gap(c, 12)
-        self.switch(c, "Show words as they are spoken", lambda: self.live, self.set_live)
+            g = tk.Frame(f, bg=self.CARD)
+            g.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 4, 0 if i == 3 else 4))
+            self.key(g, "Aa", lambda n=name: self.set_look(theme=n), bg, fg, 13)
+            self.swatch[name] = tk.Frame(g, height=3)
+            self.swatch[name].pack(fill="x", padx=8, pady=(5, 0))
+        label(c, "Column width. You can also drag the lines beside the text.")
+        self.column_b = self.choices(c, ("Narrow", "Medium", "Wide"), self.set_column)
 
-        c = section("Songs")
-        self.song_v = tk.StringVar()
-        self.song_m = self.menu(c, self.song_v, self.list_songs)
-        self.song_m.pack(fill="x")
-        self.sing_b = self.key(c, "Show lyrics", self.sing, bold=True, pady=(6, 0), fill="x")
-        f = tk.Frame(c, bg=self.CARD)
-        f.pack(fill="x", pady=(6, 0))
-        self.key(f, "Add song", lambda: self.edit_song(None), side="left", fill="x",
-                 expand=True, padx=(0, 3))
-        self.key(f, "Edit song", lambda: self.edit_song(self.song_v.get()), side="left",
-                 fill="x", expand=True, padx=(3, 0))
-        label(c, "Captions wait while a song is showing.", 8)
+        c = section("Speech")
+        self.model_b = self.choices(c, ("Parakeet", "Whisper"), self.set_model)
+        self.get_b = self.key(c, "Install Whisper...", self.get_whisper, pady=(8, 0), fill="x")
+        self.get_b.pack_forget()
+        self.model_t = tk.Label(c, bg=self.CARD, fg="#fca5a5", anchor="w", justify="left",
+                                wraplength=self.ROOM - 4, font=("Segoe UI", 10))
+        self.switch(c, "Show words as they are spoken", lambda: self.live, self.set_live, 14)
+        self.switch(c, "Say Singing during songs", lambda: self.detect, self.set_detect, 12)
 
         c = section("Transcripts")
         label(c, "Saved on this computer. Also copy them to:", 0)
@@ -1605,26 +1571,30 @@ class App:
                                wraplength=self.ROOM - 4, font=("Segoe UI", 9))
         self.copy_t.pack(fill="x", pady=(8, 0))
 
-        c = section("Speech model")
-        self.model_b = self.choices(c, ("Parakeet", "Whisper"), self.set_model)
-        self.get_b = self.key(c, "Install Whisper...", self.get_whisper, pady=(6, 0), fill="x")
-        self.get_b.pack_forget()
-        self.model_t = tk.Label(c, bg=self.CARD, fg="#fca5a5", anchor="w", justify="left",
-                                wraplength=self.ROOM - 4, font=("Segoe UI", 10))
-
         c = section("Editing")
         self.share_d = self.switch(c, "Edit from another computer", lambda: bool(self.share),
                                    self.flip_share)
         self.share_f = c.winfo_children()[0]
         self.share_t = tk.Label(c, bg=self.KEY, fg="white", justify="left", anchor="w",
-                                padx=10, pady=8, font=("Segoe UI", 11, "bold"))
-        label(c, "To edit here, click in the captions and type.", 8)
+                                padx=12, pady=10, font=("Segoe UI", 11, "bold"))
+        label(c, "To edit here, click in the captions and type.", 10)
 
         def bind(w):
-            w.bind("<MouseWheel>", wheel)
+            w.bind("<MouseWheel>", wheel, add="+")
             for child in w.winfo_children():
                 bind(child)
         bind(self.side)
+
+    def summaries(self):
+        """What each closed section is set to, beside its name."""
+        n = len(self.copies)
+        for name, text in dict(
+                Service=self.preacher or part_of_day(self.began or dt.datetime.now()),
+                Sound=self.input.get() or "No input", Text=f"{self.font} {self.size.get()}",
+                Display=self.theme.capitalize(), Speech=self.model,
+                Transcripts="This computer" if not n else f"+ {n} folder{'s' if n > 1 else ''}",
+                Editing="On" if self.share else "Off").items():
+            self.notes[name].note(text)
 
     def say(self, text):
         self.status["text"] = text
@@ -1766,181 +1736,19 @@ class App:
         self.tab.configure(bg=color or bg, fg="white" if color else fg,
                            activebackground="#6b7280", activeforeground="white")
 
-    # songs ------------------------------------------------------------
-    ANY = "No lyrics, just say Singing"
-
-    def list_songs(self):
-        """Fill the song list. Runs each time it is opened."""
-        names = self.songs.names()
-        if self.song_v.get() not in names:
-            self.song_v.set(self.ANY)
-        m = self.song_m.list
-        m.delete(0, "end")
-        for n in [self.ANY, *names]:
-            m.add_command(label=n if len(n) < 45 else n[:42] + "...",
-                          command=lambda n=n: self.pick_song(n))
-
-    def pick_song(self, name):
-        self.song_v.set(name)
-        if self.verses:                        # already singing: go to the new one
-            self.sing()
-
-    def build_song(self):
-        """The page of lyrics that covers the captions, and the form to add a song."""
-        tk = self.tk
-        self.songs, self.verses, self.verse = Songs(self.folder()), [], 0
-        self.song_f = tk.Frame(self.caps.frame, bd=0)
-        self.song_t = tk.Label(self.song_f, bd=0, justify="center")
-        self.song_t.place(relx=0.5, rely=0.46, anchor="center")
-        self.song_n = tk.Label(self.song_f, bd=0, font=("Segoe UI", 11))
-        self.song_n.place(x=20, y=14, anchor="nw")
-        f = self.song_k = tk.Frame(self.song_f)
-        f.place(relx=0.5, rely=1.0, y=-12, anchor="s")
-        self.song_b = [
-            self.key(f, text, cmd, size=12, bold=True, side="left", padx=4)
-            for text, cmd in (("Previous", lambda: self.step(-1)), ("Next", lambda: self.step(1)),
-                              ("Back to captions", self.sung))]
-        self.song_f.bind("<Configure>", lambda _e: self.lyrics())
-
-        g = self.form = tk.Frame(self.caps.frame, bg=self.BG, padx=30, pady=22)
-        self.form_h = tk.Label(g, bg=self.BG, fg="white", anchor="w",
-                               font=("Segoe UI", 15, "bold"))
-        self.form_h.pack(fill="x", pady=(0, 10))
-
-        def words(text):
-            tk.Label(g, text=text, bg=self.BG, fg=self.DIM, anchor="w",
-                     font=("Segoe UI", 10)).pack(fill="x", pady=(6, 3))
-        box = dict(bg=self.KEY, fg="white", insertbackground="white", bd=0,
-                   highlightthickness=0, font=("Segoe UI", 13))
-        words("Name")
-        self.form_n = tk.Entry(g, **box)
-        self.form_n.pack(fill="x", ipady=7)
-        words("Words. Leave an empty line between verses; each part is shown by itself.")
-        k = tk.Frame(g, bg=self.BG)
-        k.pack(side="bottom", fill="x", pady=(12, 0))
-        self.key(k, "Save song", self.save_song, self.BLUE, "white", 11, True, side="left",
-                 padx=(0, 6))
-        self.key(k, "Cancel", self.close_form, size=11, side="left")
-        self.form_e = tk.Label(k, bg=self.BG, fg="#fca5a5", font=("Segoe UI", 11))
-        self.form_e.pack(side="left", padx=12)
-        self.form_t = tk.Text(g, wrap="word", width=1, height=1, padx=10, pady=8, undo=True, **box)
-        self.form_t.pack(fill="both", expand=True)
-        self.list_songs()
-
-    def edit_song(self, name):
-        words = ""
-        if name is not None:
-            if name not in self.songs.names():
-                self.say("Pick a song from the list first, then press Edit song.")
-                return
-            words = self.songs.read(name)
-        self.old_song = name
-        self.form_h["text"] = "Edit song" if name else "Add a song"
-        self.form_e["text"] = ""
-        self.form_n.delete(0, "end")
-        self.form_n.insert(0, name or "")
-        self.form_t.delete("1.0", "end")
-        self.form_t.insert("1.0", words)
-        self.form.place(x=0, y=0, relwidth=1, relheight=1)
-        self.form.lift()
-        self.form_n.focus_set()
-
-    def close_form(self):
-        self.form.place_forget()
-        self.root.focus_set()
-
-    def save_song(self):
-        try:
-            name = self.songs.save(self.form_n.get(), self.form_t.get("1.0", "end"),
-                                   self.old_song)
-        except (ValueError, OSError) as e:
-            self.form_e["text"] = str(e)
-            return
-        self.close_form()
-        self.pick_song(name)
-
-    def sing(self):
-        """Show the song, and hold the captions so singing isn't written down wrong."""
-        name = self.song_v.get()
-        known = name in self.songs.names()
-        try:
-            self.verses = (self.songs.verses(name) if known else []) or ["\u266a  Singing  \u266a"]
-        except OSError as e:
-            self.say(f"Couldn't open that song: {e}")
-            return
-        self.verse = 0
-        self.song_n["text"] = name if known else ""
-        self.close_form()
-        self.song_f.place(x=0, y=0, relwidth=1, relheight=1)
-        self.song_f.lift()
-        self.lyrics()
-        self.hold = f"(Singing: {name})" if known else "(Singing)"
-        if self.worker:
-            self.worker.hold = self.hold
-        self.sidebar(False)
-        self.root.focus_set()
-
-    def step(self, way):
-        self.verse = max(0, min(len(self.verses) - 1, self.verse + way))
-        self.lyrics()
-
-    def sung(self):
-        """The song is over: back to live captions."""
-        self.verses, self.hold = [], None
-        if self.worker:
-            self.worker.hold = None
-        self.song_f.place_forget()
-        self.caps.live_again()
-
-    def turn(self, e, way):
-        """Page keys and arrows: verses while singing, otherwise scrolling."""
-        if e.widget in (self.form_n, self.form_t, self.page_n):
-            return
-        if self.verses:
-            self.step(way)
-        elif e.widget is not self.caps.text and e.keysym in ("Prior", "Next"):
-            self.caps.page(way)
-
-    def lyrics(self):
-        """Draw the verse as large as fits, up to a little over the caption size."""
-        if not self.verses:
-            return
-        w, h = self.song_f.winfo_width() - 80, self.song_f.winfo_height() - 150
-        if w < 100 or h < 60:
-            return
-        bg, fg = THEMES[self.theme]
-        soft = "#2f333a" if self.theme.endswith("dark") else "#ddd5c3"
-        for x in (self.song_f, self.song_t, self.song_n, self.song_k):
-            x.configure(bg=bg)
-        self.song_t["fg"] = fg
-        self.song_n["fg"] = self.caps.faint if self.theme.endswith("light") else "#7d8590"
-        size = max(20, int(self.size.get() * 1.2))
-        while True:
-            self.song_t.configure(text=self.verses[self.verse], wraplength=w,
-                                  font=caption_font(self.font, self.weight, size))
-            if size <= 12 or (self.song_t.winfo_reqheight() <= h
-                              and self.song_t.winfo_reqwidth() <= w + 4):
-                break
-            size = max(12, int(size * 0.93))
-        n = len(self.verses)
-        for b, on in zip(self.song_b, (self.verse > 0, self.verse < n - 1, True)):
-            self.paint(b, soft, fg)
-            b["state"] = "normal" if on else "disabled"
-        self.song_b[1]["text"] = f"Next ({self.verse + 1} of {n})" if n > 1 else "Next"
-
     # look -------------------------------------------------------------
     def style(self):
         self.caps.style(self.size.get(), self.theme, self.font, self.weight)
-        self.lyrics()
         self.root.configure(bg=THEMES[self.theme][0])
         self.font_v.set(self.font)
         for group, on in ((self.weight_b, self.weight), (self.channel_b, self.channel),
                           (self.model_b, self.model)):
-            for name, b in group.items():
-                self.paint(b, self.BLUE if name == on else self.KEY,
-                           "white" if name == on else self.INK)
+            group.select(on)
+        left, right = self.caps.margins
+        self.column_b.select(next((n for n, v in self.COLUMNS.items()
+                                   if abs(left - v) + abs(right - v) < 0.01), None))
         for name, edge in self.swatch.items():
-            edge["bg"] = "#60a5fa" if name == self.theme else self.CARD
+            edge["bg"] = self.BLUE if name == self.theme else self.CARD
         self.flag(self.alert)
         self.show_hold()
         dark_title(self.root, self.theme in ("soft dark", "dark"))
@@ -1961,9 +1769,12 @@ class App:
             text="Pause" if self.worker else "Resume" if self.doc.lines else "Start",
             state="normal" if self.engine else "disabled")
 
+    COLUMNS = dict(Narrow=0.28, Medium=0.15, Wide=0.02)
+
     def set_column(self, name):
-        side = dict(Narrow=0.28, Medium=0.15, Wide=0.02)[name]
+        side = self.COLUMNS[name]
         self.caps.set_margins(side, side)
+        self.column_b.select(name)
         self.save()
 
     def set_look(self, **look):
@@ -1984,7 +1795,7 @@ class App:
         elif full:                            # remember which screen it fills
             window = f"1100x700{self.root.winfo_rootx() + 60:+d}{self.root.winfo_rooty() + 40:+d}"
         self.cfg = dict(input=self.input.get(), channel=self.channel, size=self.size.get(),
-                        live=self.live, theme=self.theme, font=self.font,
+                        live=self.live, detect=self.detect, theme=self.theme, font=self.font,
                         weight=self.weight, window=window, full=full,
                         margins=self.caps.margins,
                         preachers=self.preachers, copies=self.copies, model=self.model, share=bool(self.share), pin=self.share.pin if self.share else "")
@@ -2042,7 +1853,11 @@ class App:
                 voices.fetch()
             except OSError:
                 pass
-        if not voices.FILE.exists():
+            try:
+                singing.fetch()
+            except OSError:
+                pass
+        if not (voices.FILE.exists() and singing.there()):
             threading.Thread(target=work, daemon=True).start()
 
     def dismiss(self):
@@ -2069,8 +1884,6 @@ class App:
         self.up["state"] = "disabled"
         running = bool(self.worker)
         self.done_editing()
-        if self.verses:
-            self.sung()
         self.finish_up()
         with self.doc.cond:
             lines = [{k: ln[k] for k in ("text", "heard", "gap", "at", "by")}
@@ -2152,7 +1965,7 @@ class App:
         self.engine.live = self.live
         if why:                               # stays up, so the reason isn't missed
             self.model_t["text"] = why
-            self.model_t.pack(fill="x", pady=(6, 0), after=self.model_b["Whisper"].master)
+            self.model_t.pack(fill="x", pady=(6, 0), after=self.model_b)
         self.say("Listening" if self.worker else "Ready.")
         if new:
             self.restart()
@@ -2171,7 +1984,7 @@ class App:
                 self.why = ""
         elif name == "Whisper":
             if "installed" in problem:
-                self.get_b.pack(fill="x", pady=(6, 0), after=self.model_b["Whisper"].master)
+                self.get_b.pack(fill="x", pady=(6, 0), after=self.model_b)
             self.fall_back(problem)
         else:
             self.say(f"Error: Could not load Parakeet: {problem}")
@@ -2233,6 +2046,12 @@ class App:
         self.live = not self.live
         if self.engine:
             self.engine.live = self.live
+        self.save()
+
+    def set_detect(self):
+        self.detect = not self.detect
+        if self.worker:
+            self.worker.detect = self.detect
         self.save()
 
     # transcript -------------------------------------------------------
@@ -2405,7 +2224,7 @@ class App:
             w.destroy()
         for folder in self.copies:
             f = self.tk.Frame(self.copy_f, bg=self.KEY)
-            f.pack(fill="x", pady=(0, 6))
+            f.pack(fill="x", pady=(0, 8))
             self.key(f, "\u2715", lambda d=folder: self.drop_copy(d), fg=self.DIM, side="right")
             short = folder if len(folder) < 36 else "..." + folder[-33:]
             self.tk.Label(f, text=short, bg=self.KEY, fg=self.INK, anchor="w", padx=10,
@@ -2577,7 +2396,7 @@ class App:
         self.again = False
         self.slow = 0.0
         self.worker = Worker(self.engine, self.events, self.input.get(), self.channel, self.wav)
-        self.worker.hold = self.hold
+        self.worker.detect = self.detect
         self.worker.start()
         keep_awake(True)
         self.paint(self.go, self.RED, "white")
@@ -2640,7 +2459,7 @@ class App:
                     self.loaded(*val)
                 elif kind == "newer":
                     self.news["text"] = f"Version {val} is available"
-                    self.notice.pack(fill="x", pady=(0, 10), before=self.go)
+                    self.notice.pack(fill="x", pady=(0, 12), before=self.go)
                     if not self.alert:
                         self.flag(self.BLUE)
                 elif kind == "updated":
@@ -2659,11 +2478,12 @@ class App:
             pass
         self.flow()
         self.watch()
+        self.summaries()
         if self.caps.editing and time.monotonic() - self.typed > 15:
             self.done_editing()
         lv = self.worker.level if self.worker else 0.0
         db = 20 * np.log10(max(lv, 1e-4))
-        self.meter.coords(self.bar, 0, 0, int(self.ROOM * max(0, min(1, (db + 60) / 60))), 6)
+        self.meter.coords(self.bar, 0, 0, int((self.W - 2 * self.PAD) * max(0, min(1, (db + 60) / 60))), 4)
         self.meter.itemconfigure(self.bar, fill="#ef4444" if lv > 0.98 else "#22c55e")
         self.root.after(15, self.poll)
 
