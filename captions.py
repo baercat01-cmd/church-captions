@@ -28,6 +28,7 @@ import voices
 HERE = Path(__file__).resolve().parent
 MODEL = HERE / "model"
 SETTINGS = HERE / "settings.json"
+RESUME = HERE / "resume.json"   # what was on screen, across a restart for an update
 FIXES = HERE / "word fixes.txt"
 RATE = 16000
 WIN = 512                 # samples per voice-detector step
@@ -894,7 +895,7 @@ class Paragraphs:
 
     def starts(self, length, done, text):
         """Should a paragraph start here? length is the letters in the one so far."""
-        if self.other:
+        if self.other or self.pause >= 99:     # another voice, or captions were stopped
             return True
         if not done:
             return False
@@ -1263,7 +1264,7 @@ class App:
         self.again = self.updated = False
         self.why = ""
         self.alert = self.share = self.later = self.hold = None
-        self.verses = []
+        self.verses, self.go_on, self.again_after = [], False, False
         self.doc = Doc(lambda line: self.events.put(("fixed", line)))
         self.me = ("Church PC", "here")
         self.typed, self.before, self.undos, self.offers = 0.0, {}, [], []
@@ -1331,6 +1332,7 @@ class App:
         self.sidebar(True)
         self.style()
         self.inputs()
+        self.carry_on()
         if self.cfg.get("share"):
             self.sharing(True)
         self.load(self.model)
@@ -1975,11 +1977,11 @@ class App:
         self.flag(None)
 
     def update(self):
-        if self.worker:
-            self.say("Pause the captions before updating.")
+        if self.updated:
+            self.relaunch()
             return
-        self.up["state"] = self.go["state"] = "disabled"
-        self.say("Updating...")
+        self.up["state"] = "disabled"          # captions carry on meanwhile
+        self.news["text"] = "Updating..."
 
         def work():
             try:
@@ -1988,6 +1990,47 @@ class App:
             except Exception as e:
                 self.events.put(("updated", (False, f"Couldn't update: {e}")))
         threading.Thread(target=work, daemon=True).start()
+
+    def relaunch(self):
+        """Close and open again, carrying on with the same text and transcript."""
+        self.up["state"] = "disabled"
+        running = bool(self.worker)
+        self.done_editing()
+        if self.verses:
+            self.sung()
+        self.finish_up()
+        with self.doc.cond:
+            lines = [{k: ln[k] for k in ("text", "heard", "gap", "at", "by")}
+                     for ln in self.doc.lines]
+        try:
+            RESUME.write_text(json.dumps(dict(
+                when=time.time(), running=running, lines=lines,
+                transcript=str(self.transcript) if self.transcript else "")), encoding="utf-8")
+        except OSError:
+            pass
+        if self.share:
+            self.share.close()
+        self.again_after = True
+        self.root.destroy()
+
+    def carry_on(self):
+        """After a restart for an update, put everything back."""
+        try:
+            was = json.loads(RESUME.read_text(encoding="utf-8"))
+            RESUME.unlink()
+            if time.time() - was["when"] > 300:
+                return
+            for ln in was["lines"]:
+                i = self.doc.add(ln["text"], ln["gap"])
+                self.doc.lines[i].update(heard=ln["heard"], at=ln["at"], by=ln["by"])
+                if ln["text"]:
+                    self.caps.gap = ln["gap"]
+                    self.caps.show("final", ln["text"], i)
+            if was["transcript"] and Path(was["transcript"]).exists():
+                self.transcript = Path(was["transcript"])
+            self.go_on = bool(was["running"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
     # speech model -----------------------------------------------------
     def load(self, name):
@@ -2039,6 +2082,9 @@ class App:
         if not self.worker:
             self.go["state"] = "normal"
         self.show_hold()
+        if self.go_on and not self.worker:     # captions were running before the restart
+            self.go_on = False
+            self.start()
 
     def loaded(self, name, engine, problem):
         if engine:
@@ -2402,11 +2448,11 @@ class App:
                     self.up["state"] = "normal"
                     if changed:
                         self.updated = True
-                        self.dismiss()
-                    if self.engine:
-                        self.go["state"] = "normal"
-                    self.say(words + (
-                        " Close Church Captions and open it again." if changed else ""))
+                        self.news["text"] = "Update installed. Restart to use it."
+                        self.up["text"] = "Restart now"
+                    else:
+                        self.news["text"] = "The update didn't go through"
+                    self.say(words)
                 elif kind == "stopped" and val is self.worker:
                     self.stopped()
         except queue.Empty:
@@ -2426,6 +2472,12 @@ class App:
             if not self.messagebox.askyesno("Church Captions",
                                             "Captions are running. Stop and close?"):
                 return
+        self.finish_up()
+        self.root.destroy()
+
+    def finish_up(self):
+        """Stop, and see that every last word is saved and copied."""
+        if self.worker:
             self.worker.stop_flag.set()
             self.worker.join(5)
         while not self.events.empty():        # keep the last words
@@ -2446,7 +2498,6 @@ class App:
                 kind, val = self.events.get_nowait()
                 if kind == "copied":
                     self.copied(*val)
-        self.root.destroy()
 
 
 def main():
@@ -2458,7 +2509,11 @@ def main():
             pass
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-    App(tk, ttk, filedialog, messagebox).root.mainloop()
+    app = App(tk, ttk, filedialog, messagebox)
+    app.root.mainloop()
+    if app.again_after:
+        import subprocess
+        subprocess.Popen([sys.executable, str(HERE / "captions.py")], cwd=str(HERE))
 
 
 if __name__ == "__main__":

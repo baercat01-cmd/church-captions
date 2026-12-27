@@ -12,7 +12,9 @@ INSTALL (once, with the internet on)
 UPDATE
 When a new version is out, a blue notice appears in the sidebar
 (it needs the internet to see it). Press Update now, or Later to skip it.
-Do it during the week, not right before a service. The files it replaced are
+It installs while captions run. Then press Restart now: the
+program closes, opens again and carries on with the same text. Captions stop for
+the few seconds that takes, so pick a song or a break. The files it replaced are
 kept in "previous version" in %LOCALAPPDATA%\ChurchCaptions.
 To update from a zip instead, extract it and double-click install.py.
 

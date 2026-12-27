@@ -1,8 +1,8 @@
 {
-  "version": 12,
-  "notes": "Smoother writing that fixes words in place, and transcripts can copy themselves to Google Drive or OneDrive.",
+  "version": 13,
+  "notes": "Updates install while captions run, and Restart now carries on where it left off. Smoother writing that fixes words in place. Transcripts can copy themselves to Google Drive or OneDrive.",
   "files": {
-    "captions.py": "f6b77cbc24ee2855085a0f557903de8c7030edce180ea435b7fa9c98e2b4856a",
+    "captions.py": "fd0c68831d99d689d9d9c3ae591b3404568afd05a227acd32e9631843507569d",
     "voices.py": "45a658fba94cb42a787b5e96dcd0f72cfa989ec4169d893fcbd4525caf60a99d",
     "compare.py": "4348c207b27746a3b4df5f940981936594b856345e05a4ff0b1ae40ea472d5ce",
     "updater.py": "5b1271bebd42833b85e58d9ea5b3346d2a48c056e9ad537a8a695b0af65e6e72",
