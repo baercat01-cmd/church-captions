@@ -1322,6 +1322,7 @@ class App:
         self.pace, self.out, self.next, self.slow = [], 0.0, 0.0, 0.0
         self.rate, self.drawn, self.solid = 0.0, "", 0
         self.came, self.every = 0.0, 0.35
+        self.late = 0.0
         self.seen = 0                          # letters of this phrase written so far
         try:
             self.cfg = json.loads(SETTINGS.read_text())
@@ -2444,6 +2445,13 @@ class App:
                                                  ahead=text)[1])
                 return
             if kind == "final":
+                if len(self.pace) == 1 and self.seen > len(text) + 1:
+                    # More was written than this sentence holds, so the next one is on its
+                    # way. Give it a moment, or its words would blink off and on.
+                    self.late = self.late or now
+                    if now - self.late < 0.12:
+                        return
+                self.late = 0.0
                 self.pace.pop(0)
                 self.finish(text)
                 # Words already written that belong to the next sentence stay written.

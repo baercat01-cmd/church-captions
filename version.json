@@ -1,8 +1,8 @@
 {
-  "version": 16,
-  "notes": "End and save, so devotions and the service get their own transcripts. Captions show up sooner.",
+  "version": 17,
+  "notes": "End and save, so devotions and the service get their own transcripts. Captions show up sooner and don't blink.",
   "files": {
-    "captions.py": "a11040892f119a6d6aa6925059e77c7fc40cb746e65578225bcd32bfd1947214",
+    "captions.py": "bea04c9c868a99f9d545d977d2822fbb3aed195fdc1d056ecd5e691d702406f8",
     "voices.py": "7f208075b65402a5299e491ececb3a40d22af506ef063c0c5b69902106f0c7f9",
     "figures.py": "2012d92bd90304e1d1dc9e301a006c53f0a6709f4b8639e9c499163b0a0a2079",
     "singing.py": "3d3c3b5e16bc27de2aab9503723d83ff4893d23bc5059758128ae3eeda15857f",
