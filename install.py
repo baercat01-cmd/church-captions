@@ -139,7 +139,7 @@ def main():
         archive.unlink()
 
     print("4 of 5  Installing the caption program...")
-    for name in ("captions.py", "voices.py", "figures.py", "singing.py", "look.py", "compare.py", "updater.py", "icon.ico", "version.json"):
+    for name in ("captions.py", "voices.py", "figures.py", "document.py", "singing.py", "look.py", "compare.py", "updater.py", "icon.ico", "version.json"):
         shutil.copy2(HERE / name, APP / name)
     for f in (HERE / "models").glob("singing.*"):
         shutil.copy2(f, model / f.name)

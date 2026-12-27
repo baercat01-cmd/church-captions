@@ -48,6 +48,14 @@ sign in, and pick a folder inside it. OneDrive works the same way. You can add m
 than one. New transcripts and corrections are copied about once a minute, and again
 when you pause or close. If the internet is off, they go online once it is back.
 
+THE TRANSCRIPTS ARE WORD DOCUMENTS
+They open in Word, and in Google Docs when they are in Google Drive. To open one in the
+program again, press Open a saved one under Service in the sidebar. It looks the way it
+did, and you can fix it or press Resume to carry on in it. Changes made in Word or
+Google Docs show too, as long as the file is still a .docx. Close it in Word before
+captions write to it. Older text files are turned into documents by themselves; the
+originals go in the folder Old text files.
+
 SINGING
 When people sing or music plays, the captions say Singing (or Music) and wait. They
 start again by themselves when someone talks. Turn this off under Speech in the sidebar.
@@ -56,7 +64,7 @@ A SEPARATE TRANSCRIPT FOR EACH PART
 When the program opens it asks what it is (service, devotions, Sunday school or a
 meeting) and who is speaking. The day, part of the day and date are filled in, and all
 of it goes at the top of the transcript and in its file name:
-2026-12-27 Sunday morning devotions - John Smith.txt
+2026-12-27 Sunday morning devotions - John Smith.docx
 When that part is over, press End and save. It stops, saves the transcript, clears the
 screen and asks about the next one. Pause only stops for a while: Resume carries on in
 the same transcript. The name can be left empty and added later with Change.

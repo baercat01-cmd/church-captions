@@ -3,6 +3,7 @@
 Audio in -> voice detector -> Parakeet -> large text on the caption screen.
 Nothing here uses the internet.
 """
+import base64
 import ctypes
 import datetime as dt
 import difflib
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 import numpy as np
 import sherpa_onnx
 
+import document
 import figures
 import singing
 import voices
@@ -656,7 +658,8 @@ class Share:
     """Serves the editing page to other computers on the same network."""
     PORT = 8765
 
-    def __init__(self, doc, pin, fixed):
+    def __init__(self, doc, pin, fixed, build=None):
+        self.build = build
         self.doc, self.pin, self.fixed = doc, pin, fixed
         self.people, self.misses = {}, []
         share = self
@@ -726,6 +729,9 @@ class Share:
             return 200, self.doc.since(int(d["rev"]), str(d["epoch"]))
         if path in ("/hold", "/edit") and d["epoch"] != self.doc.epoch:
             return 409, {"error": "A new transcript was started."}
+        if path == "/file":
+            name, data = self.build()
+            return 200, {"name": name, "data": base64.b64encode(data).decode()}
         if path == "/hold":
             problem = self.doc.hold(int(d["id"]), who, bool(d["on"]))
             return (409, {"error": problem}) if problem else (200, {})
@@ -827,7 +833,7 @@ async function close(release){const i=open;if(i===null)return;open=null;clearInt
 function ask(o){offer=o;$("otext").textContent='Always change "'+o[0]+'" to "'+o[1]+'" from now on?';$("offer").hidden=false}
 $("ono").onclick=()=>{$("offer").hidden=true};$("oyes").onclick=async()=>{try{await call("/always",{wrong:offer[0],right:offer[1]});$("offer").hidden=true}catch(x){$("otext").textContent=x.message}};
 addEventListener("scroll",()=>{follow=innerHeight+scrollY>=document.body.scrollHeight-80;$("down").hidden=follow},{passive:true});$("down").onclick=()=>{follow=true;bottom()};
-$("save").onclick=()=>{const t=lines.filter(l=>l.text).map(l=>"["+l.at+"] "+l.text).join("\r\n"),a=document.createElement("a");a.href=URL.createObjectURL(new Blob([t],{type:"text/plain"}));a.download="captions.txt";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+$("save").onclick=async()=>{try{const f=await call("/file",{}),raw=atob(f.data),b=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)b[i]=raw.charCodeAt(i);const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([b],{type:"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}));a.download=f.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}catch(e){alert("That didn't save. Try again.")}};
 pin=mem.get("pin");name=mem.get("name");$("name").value=name;if(pin)join().then(start,()=>{});
 </script></body></html>"""
 
@@ -1151,7 +1157,7 @@ class CaptionText:
         self.paras = Paragraphs()
         self.live_again()
 
-    def show(self, kind, text, line=None, typed=None, solid=0, ahead=""):
+    def show(self, kind, text, line=None, typed=None, solid=0, ahead="", exact=False):
         """Draw a phrase at the bottom. Returns (gap, text) as drawn.
 
         typed is how far the writing has come, in letters; the last few are still fading
@@ -1169,7 +1175,9 @@ class CaptionText:
                 self.gap, self.length = "\n", 0
             else:
                 self.gap = "" if t.get("live-1c").isspace() else " "
-        if text and not done and not first and self.gap != "\n":
+        if exact:
+            pass
+        elif text and not done and not first and self.gap != "\n":
             word = text.split(" ", 1)[0]       # the same sentence is carrying on
             if word.istitle() and word.lower() in SMALL:
                 text = text[0].lower() + text[1:]
@@ -1288,7 +1296,9 @@ def copy_new(source, target, done, renamed=()):
             del done[old]
             if (target / old).exists():
                 (target / old).replace(target / new)
-    for f in sorted(source.glob("*.txt")):
+    for f in sorted(source.glob("*.docx")):
+        if f.name.startswith("~$"):           # Word has a file open
+            continue
         when = f.stat().st_mtime_ns
         if done.get(f.name) != when:
             part = target / (f.name + ".part")
@@ -1335,7 +1345,7 @@ class App:
         self.copying = threading.Lock()
         self.renamed = {}                      # copy folder: [(old name, new name)]
         self.preacher, self.began = "", None
-        self.kind, self.ending = "Service", False
+        self.kind, self.ending, self.unsaved = "Service", False, False
         p = self.cfg.get("preachers")
         self.preachers = [x for x in p if isinstance(x, str)][:12] if isinstance(p, list) else []
 
@@ -1397,6 +1407,7 @@ class App:
         self.sidebar(True)
         self.style()
         self.inputs()
+        self.make_documents()
         self.carry_on()
         if self.cfg.get("share"):
             self.sharing(True)
@@ -1495,7 +1506,7 @@ class App:
         self.check_b.configure(pady=2, padx=6)
         foot = tk.Frame(self.side, bg=self.BG, padx=pad, pady=14)
         foot.pack(side="bottom", fill="x")
-        self.key(foot, "Open transcripts", self.open_folder, side="left", fill="x", expand=True,
+        self.key(foot, "Transcripts folder", self.open_folder, side="left", fill="x", expand=True,
                  padx=(0, 4))
         self.key(foot, "Clear screen", self.clear, side="left", fill="x", expand=True,
                  padx=(4, 0))
@@ -1559,6 +1570,7 @@ class App:
         self.key(f, "New page", self.page_form, side="left", fill="x", expand=True, padx=(0, 4))
         self.key(f, "Change", lambda: self.page_form(True), side="left", fill="x",
                  expand=True, padx=(4, 0))
+        self.key(c, "Open a saved one", self.page_form, fill="x", pady=(8, 0))
 
         c = section("Sound")
         label(c, "Input", 0)
@@ -1756,7 +1768,7 @@ class App:
             if not re.fullmatch(r"\d{6}", pin):
                 pin = f"{secrets.randbelow(10 ** 6):06d}"
             try:
-                self.share = Share(self.doc, pin, self.reload_fixes)
+                self.share = Share(self.doc, pin, self.reload_fixes, self.as_document)
             except OSError as e:
                 self.say(f"Couldn't turn on editing: {e}")
                 return
@@ -1966,21 +1978,28 @@ class App:
             RESUME.unlink()
             if time.time() - was["when"] > 300:
                 return
-            for ln in was["lines"]:
-                i = self.doc.add(ln["text"], ln["gap"])
-                self.doc.lines[i].update(heard=ln["heard"], at=ln["at"], by=ln["by"])
-                if ln["text"]:
-                    self.caps.gap = ln["gap"]
-                    self.caps.show("final", ln["text"], i)
+            self.put_back(was["lines"])
             self.preacher = str(was.get("preacher", ""))
             self.kind = str(was.get("kind", "Service"))
             self.began = (dt.datetime.fromisoformat(was["began"]) if was.get("began")
                           else dt.datetime.now())
-            if was["transcript"] and Path(was["transcript"]).exists():
-                self.transcript = Path(was["transcript"])
+            old = Path(was["transcript"]) if was["transcript"] else None
+            if old and old.suffix == ".txt":   # it has just been made into a document
+                old = old.with_suffix(".docx")
+            if old and old.exists():
+                self.transcript = old
             self.go_on = bool(was["running"])
         except (OSError, ValueError, KeyError, TypeError):
             pass
+
+    def put_back(self, lines):
+        """Show saved lines, exactly as they were."""
+        for ln in lines:
+            i = self.doc.add(ln["text"], ln["gap"])
+            self.doc.lines[i].update(heard=ln["heard"], at=ln["at"], by=ln["by"])
+            if ln["text"]:
+                self.caps.gap = ln["gap"]
+                self.caps.show("final", ln["text"], i, exact=True)
 
     # speech model -----------------------------------------------------
     def load(self, name):
@@ -2126,45 +2145,134 @@ class App:
         if sys.platform == "win32":
             os.startfile(self.folder())
 
-    @staticmethod
-    def saved(line):
-        """A line as the transcript has it, with an empty line between paragraphs."""
-        return ("\n" if line["gap"] == "\n" else "") + f"[{line['at']}] {line['text']}\n"
-
     def write(self, line):
         """Save one finished line."""
         if not line["text"]:
             return
-        try:
-            if self.transcript is None:
-                self.began = dt.datetime.now()
-                self.transcript = self.file_name()
-                self.transcript.write_text(self.heading(), encoding="utf-8")
-                self.show_page()
-            with open(self.transcript, "a", encoding="utf-8") as f:
-                f.write(self.saved(line))
-        except OSError as e:
-            self.status["text"] = f"Captions are running, but the transcript can't be saved: {e}"
+        if self.transcript is None:
+            self.began = self.began or dt.datetime.now()
+            self.transcript = self.file_name()
+            self.show_page()
+        self.rewrite()
 
-    def rewrite(self):
-        """Save the whole transcript again, with the corrections in it."""
+    def as_document(self):
+        """This page as a Word document: (name, contents)."""
+        began = self.began or dt.datetime.now()
+        with self.doc.cond:
+            lines = [dict(ln) for ln in self.doc.lines]
+        return ((self.transcript or self.file_name(began)).name,
+                document.build(f"{part_of_day(began)} {self.kind.lower()}", long_date(began),
+                               self.preacher, lines, self.kind, began, self.font))
+
+    def rewrite(self, last=False):
+        """Save the page, with the corrections in it. last: there won't be another chance."""
         if self.transcript is None:
             return
+        data = self.as_document()[1]
+        self.unsaved = True
         try:
-            new = self.transcript.with_suffix(".new")
-            with self.doc.cond:
-                text = self.heading() + "".join(
-                    self.saved(ln) for ln in self.doc.lines if ln["text"])
-                fixed = [ln for ln in self.doc.lines if ln["text"] != ln["heard"]]
-                notes = "".join(f"[{ln['at']}]\nHeard:   {ln['heard']}\n"
-                                f"Changed: {ln['text'] or '(removed)'}\n\n" for ln in fixed)
-            new.write_text(text, encoding="utf-8")
-            new.replace(self.transcript)
-            log = self.transcript.with_name(self.transcript.stem + " corrections.txt")
-            if notes or log.exists():
-                log.write_text(notes, encoding="utf-8")
+            self.put_file(self.transcript, data)
         except OSError as e:
-            self.status["text"] = f"The correction couldn't be saved to the transcript: {e}"
+            if not last:                       # such as when it is open in Word
+                self.status["text"] = ("The transcript can't be saved right now. Is it open in "
+                                       f"Word? It will keep trying. ({e.strerror or e})")
+                return
+            self.transcript = self.file_name(fresh=True)
+            try:
+                self.put_file(self.transcript, data)
+            except OSError as x:
+                self.messagebox.showerror("Church Captions",
+                                          f"The transcript couldn't be saved: {x}")
+                return
+        self.unsaved = False
+        with self.doc.cond:
+            fixed = [f"{document.clock(ln['at'])}\nHeard: {ln['heard']}\n"
+                     f"Changed: {ln['text'] or '(removed)'}"
+                     for ln in self.doc.lines if ln["text"] != ln["heard"]]
+        log = self.transcript.with_name(self.transcript.stem + " corrections.docx")
+        try:
+            if fixed or log.exists():
+                self.put_file(log, document.notes("Corrections", fixed))
+        except OSError:
+            pass                               # the next change saves it again
+
+    @staticmethod
+    def put_file(path, data):
+        part = path.with_suffix(".new")
+        part.write_bytes(data)
+        try:
+            part.replace(path)
+        except OSError:
+            part.unlink(missing_ok=True)
+            raise
+
+    def make_documents(self):
+        """Turn the older text files into documents, once. The text files are kept."""
+        try:
+            for f in list(self.folder().glob("*.txt")):
+                raw = f.read_text(encoding="utf-8-sig", errors="replace")
+                new = f.with_suffix(".docx")
+                if f.stem.endswith(" corrections"):
+                    data = document.notes("Corrections", [x for x in raw.strip().split("\n\n")
+                                                          if x.strip()])
+                else:
+                    page = document.read_text(raw, f.stem)
+                    if not page["lines"]:
+                        continue
+                    began = page["began"] or dt.datetime.fromtimestamp(f.stat().st_mtime)
+                    data = document.build(
+                        f"{part_of_day(began)} {page['kind'].lower()}", long_date(began),
+                        page["speaker"], page["lines"], page["kind"], began, self.font)
+                if not new.exists():
+                    self.put_file(new, data)
+                keep = self.folder() / "Old text files"
+                keep.mkdir(exist_ok=True)
+                f.replace(keep / f.name)
+        except OSError as e:
+            self.say(f"Some older transcripts couldn't be made into documents: {e}")
+
+    # opening a saved page ----------------------------------------------
+    def saved_pages(self):
+        try:
+            found = [f for f in self.folder().glob("*.docx")
+                     if not f.stem.endswith(" corrections") and not f.name.startswith("~$")]
+            return sorted(found, key=lambda f: f.stat().st_mtime, reverse=True)
+        except OSError:
+            return []
+
+    def browse(self):
+        f = self.filedialog.askopenfilename(
+            parent=self.root, title="Open a transcript", initialdir=str(self.folder()),
+            filetypes=[("Transcripts", "*.docx *.txt"), ("All files", "*.*")])
+        if f:
+            self.open_page(Path(f))
+
+    def open_page(self, path):
+        """Put a saved transcript back on the screen, to read, fix or carry on with."""
+        if self.worker:
+            self.caps.say("Press End and save first. Then you can open another one.", 4000)
+            self.say("Press End and save first. Then you can open another one.")
+            return
+        try:
+            page = document.read(path)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.page_e["text"] = f"Couldn't open {path.name}: {e}"
+            self.say(f"Couldn't open {path.name}: {e}")
+            return
+        self.close_page()
+        self.new_page()
+        self.preacher, self.kind = page["speaker"], page["kind"]
+        self.began = page["began"] or dt.datetime.fromtimestamp(path.stat().st_mtime)
+        self.put_back(page["lines"])
+        self.transcript = path if path.suffix.lower() == ".docx" else self.file_name()
+        self.unsaved = path.suffix.lower() != ".docx"
+        self.caps.following = False            # start reading at the top
+        self.caps.text.yview_moveto(0)
+        self.caps._jump_button()
+        self.show_page()
+        self.show_hold()
+        self.go["text"] = "Resume captions" if page["lines"] else "Start captions"
+        self.say(f"Opened: {path.name}")
 
     # pages: one transcript each, with who is preaching and when
     def build_page(self):
@@ -2196,6 +2304,9 @@ class App:
                                padx=(0, 6))
         self.key(k, "Cancel", self.close_page, size=12, side="left")
         self.renaming = False
+        self.page_e = tk.Label(g, bg=self.BG, fg="#fca5a5", anchor="w", font=("Segoe UI", 11))
+        self.page_e.pack(fill="x", pady=(8, 0))
+        self.page_o = tk.Frame(g, bg=self.BG)
 
     KINDS = ("Service", "Devotions", "Sunday school", "Meeting")
 
@@ -2221,6 +2332,19 @@ class App:
             b = self.key(self.page_r, name if len(name) < 28 else name[:26] + "...",
                          lambda n=name: self.page_ok(n), size=11, column=i % 3)
             b.grid(row=i // 3, column=i % 3, sticky="ew", padx=(0, 6), pady=(0, 6))
+        self.page_e["text"] = ""
+        self.page_o.pack_forget()
+        for w in self.page_o.winfo_children():
+            w.destroy()
+        if not rename:
+            self.tk.Label(self.page_o, text="Or open a saved one", bg=self.BG, fg=self.INK,
+                          anchor="w", font=("Segoe UI", 12)).pack(fill="x", pady=(18, 6))
+            for f in self.saved_pages()[:5]:
+                b = self.key(self.page_o, f.stem, lambda f=f: self.open_page(f), size=11,
+                             fill="x", pady=(0, 6))
+                b.anchor = "w"
+            self.key(self.page_o, "Browse...", self.browse, size=11, anchor="w")
+            self.page_o.pack(fill="x")
         self.page_f.place(x=0, y=0, relwidth=1, relheight=1)
         self.page_f.lift()
         self.page_n.focus_set()
@@ -2259,7 +2383,8 @@ class App:
         self.ending = False
         self.flush_words()
         self.done_editing()
-        self.rewrite()
+        if self.unsaved:
+            self.rewrite(last=True)
         name = self.transcript.name if self.transcript else ""
         self.new_page()
         self.kind = "Service"                  # what most often comes next
@@ -2281,28 +2406,26 @@ class App:
         self.undos, self.before = [], {}
         self.transcript = self.began = None
         self.preacher = ""
+        self.caps.live_again()
 
     def show_page(self):
         when = self.began or dt.datetime.now()
         self.page_t["text"] = (f"{part_of_day(when)}, {long_date(when)}\n{self.kind}\n"
                                f"Speaking: {self.preacher or 'not set'}")
 
-    def file_name(self):
-        """A free name such as 2026-12-27 Sunday morning service - John Smith.txt"""
+    def file_name(self, began=None, fresh=False):
+        """A free name such as 2026-12-27 Sunday morning service - John Smith.docx"""
         who = file_safe(self.preacher)
-        base = f"{self.began:%Y-%m-%d} {part_of_day(self.began)} {self.kind.lower()}" + (
+        began = began or self.began
+        base = f"{began:%Y-%m-%d} {part_of_day(began)} {self.kind.lower()}" + (
             f" - {who}" if who else "")
+        folder = self.transcript.parent if self.transcript else self.folder()
         n = 1
         while True:
-            f = self.folder() / (base + (f" ({n})" if n > 1 else "") + ".txt")
-            if f == self.transcript or not f.exists():
+            f = folder / (base + (f" ({n})" if n > 1 else "") + ".docx")
+            if (f == self.transcript and not fresh) or not f.exists():
                 return f
             n += 1
-
-    def heading(self):
-        """The top of the transcript."""
-        return (f"{part_of_day(self.began)} {self.kind.lower()}\n{long_date(self.began)}\n"
-                f"Speaking: {self.preacher or 'not given'}\n\n")
 
     def rename_file(self):
         """The preacher changed, so change the open transcript and its copies to match."""
@@ -2312,7 +2435,7 @@ class App:
         try:
             if new != old:
                 for tail in ("", " corrections"):
-                    a, b = (f.with_name(f.stem + tail + ".txt") for f in (old, new))
+                    a, b = (f.with_name(f.stem + tail + ".docx") for f in (old, new))
                     if a.exists():
                         a.replace(b)
                         for folder in self.copies:
@@ -2373,6 +2496,8 @@ class App:
             threading.Thread(target=self.copy_all, daemon=True).start()
 
     def copy_often(self):
+        if self.unsaved:
+            self.rewrite()
         self.copy_now()
         self.root.after(60000, self.copy_often)
 
@@ -2622,6 +2747,8 @@ class App:
                 self.rewrite()
         self.flush_words()
         self.sync()
+        if self.unsaved:
+            self.rewrite(last=True)
         self.save()
         if self.copies:                        # a last copy, without hanging on a slow drive
             last = threading.Thread(target=self.copy_all, daemon=True)

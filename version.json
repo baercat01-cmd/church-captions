@@ -1,10 +1,11 @@
 {
-  "version": 17,
-  "notes": "End and save, so devotions and the service get their own transcripts. Captions show up sooner and don't blink.",
+  "version": 18,
+  "notes": "Transcripts are Word documents that also open in Google Docs, and you can open them again in the program.",
   "files": {
-    "captions.py": "bea04c9c868a99f9d545d977d2822fbb3aed195fdc1d056ecd5e691d702406f8",
+    "captions.py": "c7268645651751dae7d18328837e8c68ba616563ceaf20628a93740930695c42",
     "voices.py": "7f208075b65402a5299e491ececb3a40d22af506ef063c0c5b69902106f0c7f9",
     "figures.py": "2012d92bd90304e1d1dc9e301a006c53f0a6709f4b8639e9c499163b0a0a2079",
+    "document.py": "01eb10c139aa179d291d8e9b77109d2bfe77ab1cfef6e95d498748cda64464b1",
     "singing.py": "3d3c3b5e16bc27de2aab9503723d83ff4893d23bc5059758128ae3eeda15857f",
     "look.py": "2adbf0986a30f520847df729c7073e6aaddbf5300b1df21aa73ae6b1ddfa54fe",
     "compare.py": "4348c207b27746a3b4df5f940981936594b856345e05a4ff0b1ae40ea472d5ce",
