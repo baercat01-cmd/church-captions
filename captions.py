@@ -129,7 +129,41 @@ def drop_guess(r):
         k += 1
     text = r.text[m.end():]
     return SimpleNamespace(text=text[:1].upper() + text[1:], tokens=tokens[k:],
-                           timestamps=stamps[k:])
+                           timestamps=stamps[k:], ys_log_probs=odds[k:])
+
+
+def drop_echo(r, word):
+    """After a cut in the middle of talking, the last word can be heard a second time."""
+    tokens, stamps = list(r.tokens), list(r.timestamps)
+    k = 1
+    while k < len(tokens) and not tokens[k].startswith(" "):
+        k += 1
+    if (not word or not stamps or len(stamps) != len(tokens) or stamps[0] > 0.2
+            or plain("".join(tokens[:k]).strip()) != word):
+        return r
+    odds = list(getattr(r, "ys_log_probs", None) or [])
+    return SimpleNamespace(text="".join(tokens[k:]).strip(), tokens=tokens[k:],
+                           timestamps=stamps[k:], ys_log_probs=odds[k:])
+
+
+CLEAR = -0.3              # a word heard this surely can be shown right away
+
+
+def sure_words(r, secs):
+    """For each word, whether it was heard clearly and is certainly finished."""
+    odds = list(getattr(r, "ys_log_probs", None) or [])
+    tokens, stamps = list(r.tokens), list(r.timestamps)
+    if len(odds) != len(tokens) or not tokens:
+        return []
+    out = []                                   # [lowest odds, time of its last piece]
+    for t, o, at in zip(tokens, odds, stamps):
+        if t.startswith(" ") or not out:
+            out.append([0.0, at])
+        if re.search(r"\w", t):
+            out[-1] = [min(out[-1][0], o), at]
+    ok = [o > CLEAR for o, _at in out]
+    ok[-1] = ok[-1] and secs - out[-1][1] > 0.5     # the newest may be half spoken
+    return ok if len(ok) == len(r.text.split()) else []
 
 
 class Engine:
@@ -138,7 +172,8 @@ class Engine:
     def __init__(self, emit, live=True):
         self.emit, self.live = emit, live
         self.fixes = load_fixes()
-        threads = max(1, min(4, (os.cpu_count() or 2) - 1))
+        n = os.cpu_count() or 2
+        threads = max(1, min(4, n - 1), min(6, n // 2))
         self.rec = sherpa_onnx.OfflineRecognizer.from_transducer(
             encoder=str(MODEL / "encoder.int8.onnx"),
             decoder=str(MODEL / "decoder.int8.onnx"),
@@ -158,6 +193,7 @@ class Engine:
 
     def reset(self):
         self.vad.reset()
+        self.echo = ""        # the word just before a cut
         self.pending = np.zeros(0, np.float32)
         self.buf = np.zeros(0, np.float32)
         self.speaking = False
@@ -198,7 +234,7 @@ class Engine:
         s.accept_waveform(RATE, audio)
         self.rec.decode_stream(s)
         self.cost = time.perf_counter() - t
-        return drop_guess(s.result)
+        return drop_echo(drop_guess(s.result), self.echo)
 
     def clean(self, text):
         text = re.sub(r"\s+", " ", text).strip()
@@ -209,7 +245,7 @@ class Engine:
         except Exception:                      # never lose words over how a number looks
             return text
 
-    def _partial(self, text):
+    def _partial(self, text, sure=()):
         """Put a word on screen only once two hearings in a row agree on it.
 
         The newest word always waits, since it may be half spoken. Showing words sooner
@@ -220,8 +256,10 @@ class Engine:
         new = heard[to[-1]:]
         _, was = line_up(self.locked, self.before)
         old = self.before[was[-1]:]
-        for n, o in zip(new[:-1], old):
-            if plain(n) != plain(o):
+        at = len(heard) - len(new)
+        for i, n in enumerate(new):
+            again = i < len(new) - 1 and i < len(old) and plain(n) == plain(old[i])
+            if not (again or (at + i < len(sure) and sure[at + i])):
                 break
             self.locked.append(n)
         self.before = heard
@@ -304,10 +342,12 @@ class Engine:
                             max(0.0, r.timestamps[k] - r.timestamps[k - 1] - 0.25)
                             if k < len(r.timestamps) else 0.0)
                 self.buf = self.buf[n:]
+                before = "".join(r.tokens[:k]).split()
+                self.echo = plain(before[-1]) if before else ""
                 self.last_len = 0
                 return
         if self.live:
-            self._partial(r.text)
+            self._partial(r.text, sure_words(r, secs))
 
     @staticmethod
     def _cut(r, secs):
@@ -334,6 +374,7 @@ class Engine:
         elif self.locked:
             self._final("", audio=heard)
         self.buf = self.buf[:0]
+        self.echo = ""
         self.last_len = 0
         self.locked, self.before = [], []
         self.speaking = False
@@ -1132,6 +1173,8 @@ class CaptionText:
             word = text.split(" ", 1)[0]       # the same sentence is carrying on
             if word.istitle() and word.lower() in SMALL:
                 text = text[0].lower() + text[1:]
+        elif text and done:
+            text = text[0].upper() + text[1:]  # a new sentence
         gap = self.gap or ""
         new, old = (gap + text if text else ""), t.get("live", "end-1c")
         caret = t.index("insert")
@@ -1291,6 +1334,7 @@ class App:
         self.copying = threading.Lock()
         self.renamed = {}                      # copy folder: [(old name, new name)]
         self.preacher, self.began = "", None
+        self.kind, self.ending = "Service", False
         p = self.cfg.get("preachers")
         self.preachers = [x for x in p if isinstance(x, str)][:12] if isinstance(p, list) else []
 
@@ -1329,6 +1373,9 @@ class App:
         self.hold_b.pack_forget()
         self.hold_b.place(relx=1.0, rely=1.0, x=-14, y=-12, anchor="se")
         self.hold_b.configure(width=9)
+        self.end_b = self.key(self.caps.frame, "End and save", self.end_page, size=11, bold=True,
+                              side="bottom")
+        self.end_b.pack_forget()
         self.build_offer(r)
         self.build_page()
         self.tab = tk.Button(r, text="\u2630", font=("Segoe UI", 16), bd=0, width=3,
@@ -1492,6 +1539,8 @@ class App:
         self.go = self.key(s, "Start captions", self.toggle, self.GREEN, "white", 13, True)
         self.go.radius = 10
         self.go.configure(state="disabled", pady=12)
+        self.end_s = self.key(s, "End and save", self.end_page, size=11, pady=(8, 0), fill="x")
+        self.end_s.pack_forget()
         self.status = tk.Label(s, bg=self.BG, fg=self.DIM, anchor="w", justify="left",
                                wraplength=self.W - 2 * pad - 4, font=("Segoe UI", 10))
         self.status.pack(fill="x", pady=(10, 6))
@@ -1507,7 +1556,7 @@ class App:
         f = tk.Frame(c, bg=self.CARD)
         f.pack(fill="x")
         self.key(f, "New page", self.page_form, side="left", fill="x", expand=True, padx=(0, 4))
-        self.key(f, "Change name", lambda: self.page_form(True), side="left", fill="x",
+        self.key(f, "Change", lambda: self.page_form(True), side="left", fill="x",
                  expand=True, padx=(4, 0))
 
         c = section("Sound")
@@ -1589,7 +1638,7 @@ class App:
         """What each closed section is set to, beside its name."""
         n = len(self.copies)
         for name, text in dict(
-                Service=self.preacher or part_of_day(self.began or dt.datetime.now()),
+                Service=self.preacher or self.kind,
                 Sound=self.input.get() or "No input", Text=f"{self.font} {self.size.get()}",
                 Display=self.theme.capitalize(), Speech=self.model,
                 Transcripts="This computer" if not n else f"+ {n} folder{'s' if n > 1 else ''}",
@@ -1768,6 +1817,15 @@ class App:
         self.hold_b.configure(
             text="Pause" if self.worker else "Resume" if self.doc.lines else "Start",
             state="normal" if self.engine else "disabled")
+        if self.worker or self.doc.lines:
+            self.paint(self.end_b, soft, fg)
+            self.end_b.place(relx=1.0, rely=1.0, y=-12, anchor="se",
+                             x=-22 - self.hold_b.winfo_reqwidth())
+            if not self.end_s.winfo_manager():
+                self.end_s.pack(fill="x", pady=(8, 0), after=self.go)
+        else:
+            self.end_b.place_forget()
+            self.end_s.pack_forget()
 
     COLUMNS = dict(Narrow=0.28, Medium=0.15, Wide=0.02)
 
@@ -1891,7 +1949,7 @@ class App:
         try:
             RESUME.write_text(json.dumps(dict(
                 when=time.time(), running=running, lines=lines,
-                preacher=self.preacher, began=self.began.isoformat() if self.began else "",
+                preacher=self.preacher, kind=self.kind, began=self.began.isoformat() if self.began else "",
                 transcript=str(self.transcript) if self.transcript else "")), encoding="utf-8")
         except OSError:
             pass
@@ -1914,6 +1972,7 @@ class App:
                     self.caps.gap = ln["gap"]
                     self.caps.show("final", ln["text"], i)
             self.preacher = str(was.get("preacher", ""))
+            self.kind = str(was.get("kind", "Service"))
             self.began = (dt.datetime.fromisoformat(was["began"]) if was.get("began")
                           else dt.datetime.now())
             if was["transcript"] and Path(was["transcript"]).exists():
@@ -2115,7 +2174,13 @@ class App:
         self.page_h.pack(fill="x")
         self.page_d = tk.Label(g, bg=self.BG, fg=self.DIM, anchor="w", font=("Segoe UI", 12))
         self.page_d.pack(fill="x", pady=(2, 18))
-        tk.Label(g, text="Who is preaching?", bg=self.BG, fg=self.INK, anchor="w",
+        self.page_s = tk.Label(g, bg=self.BG, fg="#4ade80", anchor="w", font=("Segoe UI", 11))
+        self.page_s.pack(fill="x")
+        tk.Label(g, text="What is it?", bg=self.BG, fg=self.INK, anchor="w",
+                 font=("Segoe UI", 12)).pack(fill="x", pady=(6, 5))
+        self.page_k = self.choices(g, self.KINDS, self.pick_kind)
+        tk.Label(g, bg=self.BG, font=("Segoe UI", 5)).pack()
+        tk.Label(g, text="Who is speaking?", bg=self.BG, fg=self.INK, anchor="w",
                  font=("Segoe UI", 12)).pack(fill="x", pady=(0, 5))
         self.page_n = tk.Entry(g, bg=self.KEY, fg="white", insertbackground="white", bd=0,
                                highlightthickness=0, font=("Segoe UI", 16))
@@ -2131,12 +2196,20 @@ class App:
         self.key(k, "Cancel", self.close_page, size=12, side="left")
         self.renaming = False
 
+    KINDS = ("Service", "Devotions", "Sunday school", "Meeting")
+
+    def pick_kind(self, name):
+        self.new_kind = name
+        self.page_k.select(name)
+
     def page_form(self, rename=False):
         """Ask who is preaching, for a new page or for the one that is open."""
         self.renaming = rename
         now = self.began if rename and self.began else dt.datetime.now()
-        self.page_h["text"] = "Change name" if rename else "New page"
+        self.page_h["text"] = "Change this page" if rename else "New page"
         self.page_d["text"] = f"{part_of_day(now)}, {long_date(now)}"
+        self.page_s["text"] = ""
+        self.pick_kind(self.kind)
         self.page_b["text"] = "Save" if rename else "Start this page"
         self.page_n.delete(0, "end")
         if rename:
@@ -2160,13 +2233,42 @@ class App:
         self.close_page()
         if not self.renaming:
             self.new_page()
-        self.preacher = name
+        self.preacher, self.kind = name, self.new_kind
         if name:
             self.preachers = [name, *(p for p in self.preachers
                                       if p.lower() != name.lower())][:12]
         self.rename_file()
         self.save()
         self.show_page()
+
+    def end_page(self):
+        """Stop, save this transcript, and get ready for the next one."""
+        if self.ending or not (self.worker or self.doc.lines):
+            return
+        if not self.messagebox.askyesno("Church Captions",
+                                        "End this transcript and save it?"):
+            return
+        if self.worker:
+            self.ending = True                 # stopped() goes on from here
+            self.toggle()
+        else:
+            self.ended()
+
+    def ended(self):
+        self.ending = False
+        self.flush_words()
+        self.done_editing()
+        self.rewrite()
+        name = self.transcript.name if self.transcript else ""
+        self.new_page()
+        self.kind = "Service"                  # what most often comes next
+        self.show_page()
+        self.show_hold()
+        self.go["text"] = "Start captions"
+        self.say(f"Saved: {name}" if name else "Nothing was said, so nothing was saved.")
+        self.page_form()
+        if name:
+            self.page_s["text"] = f"Saved: {name}"
 
     def new_page(self):
         """Finish this transcript, and start an empty one. Captions can keep running."""
@@ -2181,13 +2283,14 @@ class App:
 
     def show_page(self):
         when = self.began or dt.datetime.now()
-        self.page_t["text"] = (f"{part_of_day(when)}, {long_date(when)}\n"
-                               f"Preaching: {self.preacher or 'not set'}")
+        self.page_t["text"] = (f"{part_of_day(when)}, {long_date(when)}\n{self.kind}\n"
+                               f"Speaking: {self.preacher or 'not set'}")
 
     def file_name(self):
-        """A free name such as 2026-12-27 Sunday morning - John Smith.txt"""
+        """A free name such as 2026-12-27 Sunday morning service - John Smith.txt"""
         who = file_safe(self.preacher)
-        base = f"{self.began:%Y-%m-%d} {part_of_day(self.began)}" + (f" - {who}" if who else "")
+        base = f"{self.began:%Y-%m-%d} {part_of_day(self.began)} {self.kind.lower()}" + (
+            f" - {who}" if who else "")
         n = 1
         while True:
             f = self.folder() / (base + (f" ({n})" if n > 1 else "") + ".txt")
@@ -2197,8 +2300,8 @@ class App:
 
     def heading(self):
         """The top of the transcript."""
-        return (f"{part_of_day(self.began)}\n{long_date(self.began)}\n"
-                f"Preaching: {self.preacher or 'not given'}\n\n")
+        return (f"{part_of_day(self.began)} {self.kind.lower()}\n{long_date(self.began)}\n"
+                f"Speaking: {self.preacher or 'not given'}\n\n")
 
     def rename_file(self):
         """The preacher changed, so change the open transcript and its copies to match."""
@@ -2316,7 +2419,7 @@ class App:
             return
         # Aim to finish just as the next words arrive, easing between speeds.
         waiting = sum(len(p[1]) for p in self.pace if p[0] != "phrase") - self.out
-        goal = max(22.0, waiting / max(0.3, self.every))
+        goal = max(30.0, waiting / max(0.2, 0.6 * self.every))
         self.rate += (goal - self.rate) * min(1.0, gone * 9)
         move = gone * self.rate
         fade = self.caps.FADE
@@ -2423,6 +2526,8 @@ class App:
         if not self.status["text"].startswith("Error"):
             self.say("Paused." if asked else "Recording finished.")
         self.copy_now()
+        if self.ending:
+            self.ended()
 
     def watch(self):
         """If Whisper can't keep up for several seconds, go back to Parakeet."""

@@ -52,12 +52,14 @@ SINGING
 When people sing or music plays, the captions say Singing (or Music) and wait. They
 start again by themselves when someone talks. Turn this off under Speech in the sidebar.
 
-A NEW PAGE FOR EACH SERVICE
-When the program opens, and whenever you press New page in the sidebar, it asks who
-is preaching. Type a name or pick one used before. The day, part of the day and date
-are filled in, and all of it goes at the top of the transcript and in its file name:
-2026-12-27 Sunday morning - John Smith.txt
-You can leave the name empty and add it later with Change name.
+A SEPARATE TRANSCRIPT FOR EACH PART
+When the program opens it asks what it is (service, devotions, Sunday school or a
+meeting) and who is speaking. The day, part of the day and date are filled in, and all
+of it goes at the top of the transcript and in its file name:
+2026-12-27 Sunday morning devotions - John Smith.txt
+When that part is over, press End and save. It stops, saves the transcript, clears the
+screen and asks about the next one. Pause only stops for a while: Resume carries on in
+the same transcript. The name can be left empty and added later with Change.
 
 FIXING MISTAKES DURING THE SERVICE
 On this computer: click in the captions and type, like a document. Ctrl+Z undoes.

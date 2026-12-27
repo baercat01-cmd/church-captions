@@ -1,9 +1,9 @@
 {
-  "version": 15,
-  "notes": "Sidebar sections open and close, with a cleaner look. The captions say Singing during songs and start again by themselves.",
+  "version": 16,
+  "notes": "End and save, so devotions and the service get their own transcripts. Captions show up sooner.",
   "files": {
-    "captions.py": "97e6f1843bb9eea5b81db8818047588279a31e74f651026eb5d4e7ea47728b89",
-    "voices.py": "3115acf357122140f0849a990b98af7dadffc9e37980ca1000d775a026b5825c",
+    "captions.py": "a11040892f119a6d6aa6925059e77c7fc40cb746e65578225bcd32bfd1947214",
+    "voices.py": "7f208075b65402a5299e491ececb3a40d22af506ef063c0c5b69902106f0c7f9",
     "figures.py": "2012d92bd90304e1d1dc9e301a006c53f0a6709f4b8639e9c499163b0a0a2079",
     "singing.py": "3d3c3b5e16bc27de2aab9503723d83ff4893d23bc5059758128ae3eeda15857f",
     "look.py": "2adbf0986a30f520847df729c7073e6aaddbf5300b1df21aa73ae6b1ddfa54fe",

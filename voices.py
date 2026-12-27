@@ -14,8 +14,8 @@ SHA = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
 URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
        "speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx")
 RATE = 16000
-SHORTEST = 1.5            # seconds of sound needed to judge a voice
-DIFFERENT = (0.47, 0.52)  # less alike than this is another person (short clip, long clip)
+SHORTEST = 1.0            # seconds of sound needed to judge a voice
+DIFFERENT = (0.38, 0.47, 0.52)   # less alike than this is another person, after 1, 1.5 and 2.5 s
 
 
 def fetch():
@@ -68,7 +68,7 @@ class Voices:
         return v is not None and self.differs(v, audio)
 
     def differs(self, v, audio):
-        limit = np.interp(len(audio) / RATE, (SHORTEST, 2.5), DIFFERENT)
+        limit = np.interp(len(audio) / RATE, (SHORTEST, 1.5, 2.5), DIFFERENT)
         return float(v @ self.now) < limit
 
     def learn(self, audio):
