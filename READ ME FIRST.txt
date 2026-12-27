@@ -12,6 +12,7 @@ INSTALL (once, with the internet on)
 UPDATE
 When a new version is out, a blue notice appears in the sidebar
 (it needs the internet to see it). Press Update now, or Later to skip it.
+To look right away, press Check for updates at the top of the sidebar.
 It installs while captions run. Then press Restart now: the
 program closes, opens again and carries on with the same text. Captions stop for
 the few seconds that takes, so pick a song or a break. The files it replaced are
@@ -57,6 +58,13 @@ Captions can't follow singing well, so show the real words instead.
 With no song picked, the screen just says Singing.
 Songs are text files in Documents > Church Captions > Songs. Copy that folder to
 put the same songs on another computer.
+
+A NEW PAGE FOR EACH SERVICE
+When the program opens, and whenever you press New page in the sidebar, it asks who
+is preaching. Type a name or pick one used before. The day, part of the day and date
+are filled in, and all of it goes at the top of the transcript and in its file name:
+2026-12-27 Sunday morning - John Smith.txt
+You can leave the name empty and add it later with Change name.
 
 FIXING MISTAKES DURING THE SERVICE
 On this computer: click in the captions and type, like a document. Ctrl+Z undoes.

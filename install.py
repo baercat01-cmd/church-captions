@@ -2,6 +2,7 @@
 import hashlib
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -36,6 +37,17 @@ def sha(path):
     return h.hexdigest()
 
 
+def trust():
+    """Windows can lack a certificate until a browser fetches it, so add pip's own list."""
+    c = ssl.create_default_context()
+    try:
+        from pip._vendor import certifi
+        c.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    return c
+
+
 def download(item, folder):
     """Download with resume, so a dropped connection doesn't start over."""
     name, size, digest = item
@@ -49,7 +61,7 @@ def download(item, folder):
             try:
                 req = urllib.request.Request(BASE + name, headers={
                     "User-Agent": "ChurchCaptions", "Range": f"bytes={have}-"})
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with urllib.request.urlopen(req, timeout=30, context=trust()) as r:
                     resume = have and r.status == 206
                     have = have if resume else 0
                     with open(part, "ab" if resume else "wb") as f:
@@ -127,7 +139,7 @@ def main():
         archive.unlink()
 
     print("4 of 5  Installing the caption program...")
-    for name in ("captions.py", "voices.py", "compare.py", "updater.py", "icon.ico", "version.json"):
+    for name in ("captions.py", "voices.py", "figures.py", "compare.py", "updater.py", "icon.ico", "version.json"):
         shutil.copy2(HERE / name, APP / name)
     if not (APP / "word fixes.txt").exists():
         shutil.copy2(HERE / "word fixes.txt", APP / "word fixes.txt")

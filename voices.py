@@ -5,6 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
+import updater
+
 HERE = Path(__file__).resolve().parent
 FILE = HERE / "model" / "voices.onnx"
 SIZE = 26530589
@@ -22,7 +24,7 @@ def fetch():
         return True
     part = FILE.with_suffix(".part")
     req = urllib.request.Request(URL, headers={"User-Agent": "ChurchCaptions"})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=30, context=updater.trust()) as r:
         data = r.read(SIZE + 1)
     if hashlib.sha256(data).hexdigest() != SHA:
         raise OSError("the voice file didn't download correctly")

@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import numpy as np
 import sherpa_onnx
 
+import figures
 import voices
 
 HERE = Path(__file__).resolve().parent
@@ -196,7 +197,10 @@ class Engine:
         text = re.sub(r"\s+", " ", text).strip()
         for rx, right in self.fixes:
             text = rx.sub(lambda _m, r=right: r, text)
-        return text
+        try:
+            return figures.tidy_numbers(text)
+        except Exception:                      # never lose words over how a number looks
+            return text
 
     def _partial(self, text):
         """Put a word on screen only once two hearings in a row agree on it.
@@ -1192,7 +1196,21 @@ class CaptionText:
         t.after(2500, lambda: t.tag_remove("fixed", "1.0", "end"))
 
 
-def copy_new(source, target, done):
+def part_of_day(when):
+    """Such as Sunday morning."""
+    part = "morning" if when.hour < 12 else "afternoon" if when.hour < 17 else "evening"
+    return f"{when:%A} {part}"
+
+
+def long_date(when):
+    return f"{when:%B} {when.day}, {when.year}"
+
+
+def file_safe(name):
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", " ".join(name.split())).strip(" .")[:80]
+
+
+def copy_new(source, target, done, renamed=()):
     """Copy transcripts that are new or changed since last time. Returns what is there now.
 
     done is {file name: time it was changed}, so one deleted from the target stays gone.
@@ -1201,6 +1219,11 @@ def copy_new(source, target, done):
     if not target.is_dir():
         raise OSError("that folder isn't there right now")
     done = dict(done)
+    for old, new in renamed:
+        if old in done:
+            del done[old]
+            if (target / old).exists():
+                (target / old).replace(target / new)
     for f in sorted(source.glob("*.txt")):
         when = f.stat().st_mtime_ns
         if done.get(f.name) != when:
@@ -1236,7 +1259,7 @@ class Songs:
 
     def save(self, name, words, old=None):
         """Returns the name it was saved under."""
-        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", " ".join(name.split())).strip(" .")[:80]
+        name = file_safe(name)
         if not name or not words.strip():
             raise ValueError("Give the song a name and its words.")
         if name != old and (self.folder / f"{name}.txt").exists():
@@ -1281,6 +1304,10 @@ class App:
         self.copies = {k: v for k, v in c.items() if isinstance(v, dict)} \
             if isinstance(c, dict) else {}
         self.copying = threading.Lock()
+        self.renamed = {}                      # copy folder: [(old name, new name)]
+        self.preacher, self.began = "", None
+        p = self.cfg.get("preachers")
+        self.preachers = [x for x in p if isinstance(x, str)][:12] if isinstance(p, list) else []
 
         def pick(key, allowed, default):
             return self.cfg.get(key) if self.cfg.get(key) in allowed else default
@@ -1314,6 +1341,7 @@ class App:
         self.hold_b.configure(width=9)
         self.build_offer(r)
         self.build_song()
+        self.build_page()
         self.tab = tk.Button(r, text="\u2630", font=("Segoe UI", 16), bd=0, width=3,
                              highlightthickness=0, takefocus=0,
                              command=lambda: self.sidebar(True))
@@ -1340,6 +1368,9 @@ class App:
         self.get_voices()
         self.show_copies()
         self.copy_often()
+        self.show_page()
+        if not self.doc.lines and not self.go_on:
+            self.page_form()                   # a fresh page: ask who is preaching
         r.after(50, self.poll)
 
     # window -----------------------------------------------------------
@@ -1436,8 +1467,13 @@ class App:
                  side="right", anchor="n")
         tk.Label(head, text="Church Captions", bg=self.BG, fg="white", anchor="w",
                  font=("Segoe UI", 15, "bold")).pack(fill="x")
-        tk.Label(head, text=f"Version {version()}", bg=self.BG, fg=self.DIM, anchor="w",
-                 font=("Segoe UI", 9)).pack(fill="x")
+        f = tk.Frame(head, bg=self.BG)
+        f.pack(fill="x")
+        tk.Label(f, text=f"Version {version()}", bg=self.BG, fg=self.DIM, anchor="w",
+                 font=("Segoe UI", 9)).pack(side="left")
+        self.check_b = self.key(f, "Check for updates", self.check, self.BG, "#7cb0ff", 9,
+                                side="left", padx=(6, 0))
+        self.check_b.configure(pady=0, padx=4)
         tk.Frame(self.side, bg=self.KEY, height=1).pack(side="top", fill="x")
         foot = tk.Frame(self.side, bg=self.BG, padx=pad, pady=12)
         foot.pack(side="bottom", fill="x")
@@ -1486,6 +1522,16 @@ class App:
         self.status = tk.Label(s, bg=self.BG, fg=self.DIM, anchor="w", justify="left",
                                wraplength=self.W - 2 * pad - 4, font=("Segoe UI", 10))
         self.status.pack(fill="x", pady=(8, 0))
+
+        c = section("Service")
+        self.page_t = tk.Label(c, bg=self.CARD, fg=self.INK, anchor="w", justify="left",
+                               wraplength=self.ROOM - 4, font=("Segoe UI", 10))
+        self.page_t.pack(fill="x", pady=(0, 8))
+        f = tk.Frame(c, bg=self.CARD)
+        f.pack(fill="x")
+        self.key(f, "New page", self.page_form, side="left", fill="x", expand=True, padx=(0, 3))
+        self.key(f, "Change name", lambda: self.page_form(True), side="left", fill="x",
+                 expand=True, padx=(3, 0))
 
         c = section("Sound")
         label(c, "Input", 0)
@@ -1848,7 +1894,7 @@ class App:
 
     def turn(self, e, way):
         """Page keys and arrows: verses while singing, otherwise scrolling."""
-        if e.widget in (self.form_n, self.form_t):
+        if e.widget in (self.form_n, self.form_t, self.page_n):
             return
         if self.verses:
             self.step(way)
@@ -1941,7 +1987,7 @@ class App:
                         live=self.live, theme=self.theme, font=self.font,
                         weight=self.weight, window=window, full=full,
                         margins=self.caps.margins,
-                        copies=self.copies, model=self.model, share=bool(self.share), pin=self.share.pin if self.share else "")
+                        preachers=self.preachers, copies=self.copies, model=self.model, share=bool(self.share), pin=self.share.pin if self.share else "")
         try:
             SETTINGS.write_text(json.dumps(self.cfg))
         except OSError:
@@ -1961,6 +2007,33 @@ class App:
         if not self.updated:
             threading.Thread(target=work, daemon=True).start()
             self.root.after(6 * 3600 * 1000, self.look)
+
+    def check(self):
+        """Look for a new version right now, and say what was found."""
+        if self.updated:
+            return
+        self.check_b.configure(text="Checking...", state="disabled")
+
+        def work():
+            try:
+                import updater
+                n = updater.newest()
+                self.events.put(("checked", (n, "")))
+            except Exception as e:
+                self.events.put(("checked", (0, str(e))))
+        threading.Thread(target=work, daemon=True).start()
+
+    def checked(self, newest, problem):
+        self.check_b["state"] = "normal"
+        if problem:
+            self.check_b["text"] = "Check for updates"
+            self.say(f"Couldn't check for updates. Is the internet on? ({problem})")
+        elif newest > version():
+            self.check_b["text"] = "Check for updates"
+            self.events.put(("newer", newest))
+        else:
+            self.check_b["text"] = "Up to date"
+            self.root.after(5000, lambda: self.check_b.configure(text="Check for updates"))
 
     def get_voices(self):
         """Fetch the voice file quietly when there is internet. Captions work without it."""
@@ -2005,6 +2078,7 @@ class App:
         try:
             RESUME.write_text(json.dumps(dict(
                 when=time.time(), running=running, lines=lines,
+                preacher=self.preacher, began=self.began.isoformat() if self.began else "",
                 transcript=str(self.transcript) if self.transcript else "")), encoding="utf-8")
         except OSError:
             pass
@@ -2026,6 +2100,9 @@ class App:
                 if ln["text"]:
                     self.caps.gap = ln["gap"]
                     self.caps.show("final", ln["text"], i)
+            self.preacher = str(was.get("preacher", ""))
+            self.began = (dt.datetime.fromisoformat(was["began"]) if was.get("began")
+                          else dt.datetime.now())
             if was["transcript"] and Path(was["transcript"]).exists():
                 self.transcript = Path(was["transcript"])
             self.go_on = bool(was["running"])
@@ -2181,8 +2258,10 @@ class App:
             return
         try:
             if self.transcript is None:
-                name = dt.datetime.now().strftime("%Y-%m-%d %H%M%S") + ".txt"
-                self.transcript = self.folder() / name
+                self.began = dt.datetime.now()
+                self.transcript = self.file_name()
+                self.transcript.write_text(self.heading(), encoding="utf-8")
+                self.show_page()
             with open(self.transcript, "a", encoding="utf-8") as f:
                 f.write(self.saved(line))
         except OSError as e:
@@ -2195,7 +2274,8 @@ class App:
         try:
             new = self.transcript.with_suffix(".new")
             with self.doc.cond:
-                text = "".join(self.saved(ln) for ln in self.doc.lines if ln["text"])
+                text = self.heading() + "".join(
+                    self.saved(ln) for ln in self.doc.lines if ln["text"])
                 fixed = [ln for ln in self.doc.lines if ln["text"] != ln["heard"]]
                 notes = "".join(f"[{ln['at']}]\nHeard:   {ln['heard']}\n"
                                 f"Changed: {ln['text'] or '(removed)'}\n\n" for ln in fixed)
@@ -2206,6 +2286,118 @@ class App:
                 log.write_text(notes, encoding="utf-8")
         except OSError as e:
             self.status["text"] = f"The correction couldn't be saved to the transcript: {e}"
+
+    # pages: one transcript each, with who is preaching and when
+    def build_page(self):
+        tk = self.tk
+        g = self.page_f = tk.Frame(self.caps.frame, bg=self.BG, padx=30, pady=26)
+        self.page_h = tk.Label(g, bg=self.BG, fg="white", anchor="w",
+                               font=("Segoe UI", 17, "bold"))
+        self.page_h.pack(fill="x")
+        self.page_d = tk.Label(g, bg=self.BG, fg=self.DIM, anchor="w", font=("Segoe UI", 12))
+        self.page_d.pack(fill="x", pady=(2, 18))
+        tk.Label(g, text="Who is preaching?", bg=self.BG, fg=self.INK, anchor="w",
+                 font=("Segoe UI", 12)).pack(fill="x", pady=(0, 5))
+        self.page_n = tk.Entry(g, bg=self.KEY, fg="white", insertbackground="white", bd=0,
+                               highlightthickness=0, font=("Segoe UI", 16))
+        self.page_n.pack(fill="x", ipady=9)
+        self.page_n.bind("<Return>", lambda _e: self.page_ok())
+        self.page_n.bind("<Escape>", lambda _e: self.close_page())
+        self.page_r = tk.Frame(g, bg=self.BG)
+        self.page_r.pack(fill="x", pady=(10, 0))
+        k = tk.Frame(g, bg=self.BG)
+        k.pack(fill="x", pady=(22, 0))
+        self.page_b = self.key(k, "", self.page_ok, self.BLUE, "white", 12, True, side="left",
+                               padx=(0, 6))
+        self.key(k, "Cancel", self.close_page, size=12, side="left")
+        self.renaming = False
+
+    def page_form(self, rename=False):
+        """Ask who is preaching, for a new page or for the one that is open."""
+        self.renaming = rename
+        now = self.began if rename and self.began else dt.datetime.now()
+        self.page_h["text"] = "Change name" if rename else "New page"
+        self.page_d["text"] = f"{part_of_day(now)}, {long_date(now)}"
+        self.page_b["text"] = "Save" if rename else "Start this page"
+        self.page_n.delete(0, "end")
+        if rename:
+            self.page_n.insert(0, self.preacher)
+        for w in self.page_r.winfo_children():
+            w.destroy()
+        for i, name in enumerate(self.preachers[:9]):
+            b = self.key(self.page_r, name if len(name) < 28 else name[:26] + "...",
+                         lambda n=name: self.page_ok(n), size=11, column=i % 3)
+            b.grid(row=i // 3, column=i % 3, sticky="ew", padx=(0, 6), pady=(0, 6))
+        self.page_f.place(x=0, y=0, relwidth=1, relheight=1)
+        self.page_f.lift()
+        self.page_n.focus_set()
+
+    def close_page(self):
+        self.page_f.place_forget()
+        self.root.focus_set()
+
+    def page_ok(self, name=None):
+        name = " ".join((self.page_n.get() if name is None else name).split())[:80]
+        self.close_page()
+        if not self.renaming:
+            self.new_page()
+        self.preacher = name
+        if name:
+            self.preachers = [name, *(p for p in self.preachers
+                                      if p.lower() != name.lower())][:12]
+        self.rename_file()
+        self.save()
+        self.show_page()
+
+    def new_page(self):
+        """Finish this transcript, and start an empty one. Captions can keep running."""
+        self.done_editing()
+        self.flush_words()
+        self.copy_now()
+        self.doc.clear()
+        self.caps.clear()
+        self.undos, self.before = [], {}
+        self.transcript = self.began = None
+        self.preacher = ""
+
+    def show_page(self):
+        when = self.began or dt.datetime.now()
+        self.page_t["text"] = (f"{part_of_day(when)}, {long_date(when)}\n"
+                               f"Preaching: {self.preacher or 'not set'}")
+
+    def file_name(self):
+        """A free name such as 2026-12-27 Sunday morning - John Smith.txt"""
+        who = file_safe(self.preacher)
+        base = f"{self.began:%Y-%m-%d} {part_of_day(self.began)}" + (f" - {who}" if who else "")
+        n = 1
+        while True:
+            f = self.folder() / (base + (f" ({n})" if n > 1 else "") + ".txt")
+            if f == self.transcript or not f.exists():
+                return f
+            n += 1
+
+    def heading(self):
+        """The top of the transcript."""
+        return (f"{part_of_day(self.began)}\n{long_date(self.began)}\n"
+                f"Preaching: {self.preacher or 'not given'}\n\n")
+
+    def rename_file(self):
+        """The preacher changed, so change the open transcript and its copies to match."""
+        if self.transcript is None:
+            return
+        old, new = self.transcript, self.file_name()
+        try:
+            if new != old:
+                for tail in ("", " corrections"):
+                    a, b = (f.with_name(f.stem + tail + ".txt") for f in (old, new))
+                    if a.exists():
+                        a.replace(b)
+                        for folder in self.copies:
+                            self.renamed.setdefault(folder, []).append((a.name, b.name))
+                self.transcript = new
+        except OSError as e:
+            self.say(f"The transcript's name couldn't be changed: {e}")
+        self.rewrite()
 
     # copies, such as to a Google Drive or OneDrive folder on this computer
     def show_copies(self, note=""):
@@ -2245,7 +2437,11 @@ class App:
         with self.copying:
             for folder, done in list(self.copies.items()):
                 try:
-                    self.events.put(("copied", (folder, copy_new(self.folder(), folder, done), "")))
+                    moves = list(self.renamed.get(folder, []))
+                    now = copy_new(self.folder(), folder, done, moves)
+                    if moves:
+                        del self.renamed[folder][:len(moves)]
+                    self.events.put(("copied", (folder, now, "")))
                 except OSError as e:
                     self.events.put(("copied", (folder, None, str(e))))
 
@@ -2368,6 +2564,8 @@ class App:
             self.say("No sound input found. Plug in the soundboard interface, then open the "
                      "list under Sound.")
             return
+        if self.page_f.winfo_ismapped():       # don't lose a name that was just typed
+            self.page_ok()
         self.wav = wav
         self.listen()
         self.sidebar(False)                   # give the captions the whole window
@@ -2434,6 +2632,8 @@ class App:
                 elif kind == "error":
                     self.say("Error: " + val)
                     self.flag(self.RED)
+                elif kind == "checked":
+                    self.checked(*val)
                 elif kind == "copied":
                     self.copied(*val)
                 elif kind == "loaded":

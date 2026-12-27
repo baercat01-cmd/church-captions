@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import shutil
+import ssl
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -19,17 +20,33 @@ def installed():
         return 0
 
 
+def trust():
+    """Windows can lack a certificate until a browser fetches it, so add pip's own list."""
+    c = ssl.create_default_context()
+    try:
+        from pip._vendor import certifi
+        c.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    return c
+
+
 def get(name):
     req = urllib.request.Request(SOURCE + name, headers={"User-Agent": "ChurchCaptions"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=20, context=trust()) as r:
         return r.read()
+
+
+def newest():
+    """The number of the version online."""
+    return int(json.loads(get("version.json"))["version"])
 
 
 def available():
     """The newer version's number, or None. Quiet when there is no internet."""
     try:
-        newest = json.loads(get("version.json"))["version"]
-        return newest if newest > installed() else None
+        n = newest()
+        return n if n > installed() else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
