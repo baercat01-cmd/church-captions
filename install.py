@@ -7,19 +7,23 @@ import sys
 import tarfile
 import time
 import traceback
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 APP = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ChurchCaptions"
-BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 NAME = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
-PARAKEET = (NAME + ".tar.bz2", 482440461,
-            "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714")
-VAD = ("silero_vad.onnx", 643854,
+PARAKEET = ("asr-models/" + NAME + ".tar.bz2", 482423982,
+            "32138e576b4f074155bb3c51f3a7c242c741948b5fce2c6e670cfbf43ccd4775")
+VAD = ("asr-models/silero_vad.onnx", 643854,
        "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6")
 PACKAGES = ["sherpa-onnx==2.0.4", "sounddevice==0.5.6", "soundfile==0.14.0", "numpy>=2,<3"]
-WANTED = ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
+WANTED = ["encoder.int8.onnx", "encoder.int8.weights", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
+# Hears when the speaker changes. The same file is named in voices.py.
+VOICES = ("speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx", 26530589,
+          "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b")
 WINDOWS = sys.platform == "win32"
 PY_LINK = "https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe"
 
@@ -35,7 +39,8 @@ def sha(path):
 def download(item, folder):
     """Download with resume, so a dropped connection doesn't start over."""
     name, size, digest = item
-    dest, part = folder / name, folder / (name + ".part")
+    dest = folder / name.rsplit("/", 1)[-1]
+    part = dest.with_name(dest.name + ".part")
     if dest.exists() and sha(dest) == digest:
         return dest
     for attempt in range(1, 31):
@@ -53,6 +58,13 @@ def download(item, folder):
                             have += len(b)
                             print(f"\r   {have / 1e6:6.0f} of {size / 1e6:.0f} MB", end="")
                 print()
+            except urllib.error.HTTPError as e:
+                if e.code in (404, 410, 416):
+                    raise RuntimeError(f"{dest.name} was changed or removed online, so this "
+                                       "installer is out of date. Get the newest one.") from e
+                print(f"\n   Connection problem ({e}). Trying again...")
+                time.sleep(min(attempt * 2, 20))
+                continue
             except OSError as e:
                 print(f"\n   Connection problem ({e}). Trying again...")
                 time.sleep(min(attempt * 2, 20))
@@ -97,6 +109,8 @@ def main():
 
     print("3 of 5  Downloading Parakeet...")
     download(VAD, model)
+    if not (model / "voices.onnx").exists():
+        download(VOICES, model).replace(model / "voices.onnx")
     if not (model / "done.txt").exists():
         archive = download(PARAKEET, APP)
         print("   Unpacking (this takes a few minutes)...")
@@ -113,7 +127,7 @@ def main():
         archive.unlink()
 
     print("4 of 5  Installing the caption program...")
-    for name in ("captions.py", "compare.py", "updater.py", "icon.ico", "version.json"):
+    for name in ("captions.py", "voices.py", "compare.py", "updater.py", "icon.ico", "version.json"):
         shutil.copy2(HERE / name, APP / name)
     if not (APP / "word fixes.txt").exists():
         shutil.copy2(HERE / "word fixes.txt", APP / "word fixes.txt")

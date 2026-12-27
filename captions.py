@@ -17,9 +17,12 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import sherpa_onnx
+
+import voices
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE / "model"
@@ -104,6 +107,27 @@ def line_up(locked, heard):
     return words, to
 
 
+# What the model says when it hears a cough, a breath or half a word.
+FILLER = re.compile(r"\s*(yeah|yep|okay|mm-hmm|mm|mhm|hmm|uh-huh)\b[.,!?]*\s*", re.I)
+SURE = -0.6               # a filler really spoken scores above this, a guess below
+
+
+def drop_guess(r):
+    """Take off a "Yeah" the model only guessed at, at the start of a phrase."""
+    m = FILLER.match(r.text)
+    odds = list(getattr(r, "ys_log_probs", None) or [])
+    if not m or not odds or odds[0] > SURE:
+        return r
+    tokens, stamps = list(r.tokens), list(r.timestamps)
+    k, size = 0, 0
+    while k < len(tokens) and size < len(m[0].rstrip()):
+        size += len(tokens[k]) if k else len(tokens[k].lstrip())
+        k += 1
+    text = r.text[m.end():]
+    return SimpleNamespace(text=text[:1].upper() + text[1:], tokens=tokens[k:],
+                           timestamps=stamps[k:])
+
+
 class Engine:
     """Turns 16 kHz audio into events: ('partial', text) and ('final', text)."""
 
@@ -125,6 +149,7 @@ class Engine:
         c.silero_vad.max_speech_duration = 3600
         c.sample_rate = RATE
         self.vad = sherpa_onnx.VoiceActivityDetector(c, buffer_size_in_seconds=60)
+        self.voices = voices.Voices()
         self.reset()
 
     def reset(self):
@@ -136,6 +161,26 @@ class Engine:
         self.locked = []      # words on screen for this phrase; these never change
         self.before = []      # the previous hearing of this phrase
         self.cost = 0.3       # seconds the last decode took
+        self.clock = 0        # samples heard so far
+        self.ended = None     # when the last words ended, in samples
+        self.pause = 99.0     # quiet seconds before this phrase
+        self.fresh = True     # this phrase hasn't been announced yet
+        self.sentence = True  # the last phrase finished its sentence
+        self.voices.ready()
+
+    def _open(self, audio):
+        """Announce a phrase, with what is needed to tell if a paragraph starts here."""
+        if self.fresh:
+            self.fresh = False
+            self.emit("phrase", (self.pause, self.voices.changed(audio)))
+
+    def _wait(self):
+        """After a pause, hold the first words a moment to hear whose voice it is.
+
+        Words never move once shown, so the paragraph has to be settled before them.
+        """
+        return (self.fresh and self.sentence and self.pause < 99 and self.voices.net
+                and len(self.buf) < PREROLL + voices.SHORTEST * RATE)
 
     def decode(self, audio):
         t = time.perf_counter()
@@ -143,7 +188,7 @@ class Engine:
         s.accept_waveform(RATE, audio)
         self.rec.decode_stream(s)
         self.cost = time.perf_counter() - t
-        return s.result
+        return drop_guess(s.result)
 
     def clean(self, text):
         text = re.sub(r"\s+", " ", text).strip()
@@ -167,10 +212,13 @@ class Engine:
                 break
             self.locked.append(n)
         self.before = heard
-        self.emit("partial", self.clean(" ".join(self.locked)))
+        if self.locked and not self._wait():
+            self._open(self.buf[PREROLL:])
+            self.emit("partial", self.clean(" ".join(self.locked)))
 
-    def _final(self, text, rest=""):
-        """Finish a phrase. rest is speech already heard that belongs to the next one."""
+    def _final(self, text, rest="", audio=None, tail=None, pause=0.0):
+        """Finish a phrase. rest is speech already heard that belongs to the next one,
+        and tail is its sound."""
         heard, after = text.split(), rest.split()
         words, to = line_up(self.locked, heard + after)
         keep = len(words)
@@ -180,8 +228,18 @@ class Engine:
         text = " ".join(words[:keep] + heard[to[keep]:])
         self.locked, self.before = words[keep:], after
         text = self.clean(text)
-        self.emit("final", text if re.search(r"\w", text) else "")
+        if re.search(r"\w", text):
+            self._open(audio)
+            self.emit("final", text)
+            self.sentence = text.rstrip("\"')\u201d")[-1:] in (".", "?", "!")
+            self.voices.learn(audio)
+            self.fresh, self.pause = True, pause
+            self.ended = self.clock
+        elif not self.fresh:
+            self.emit("final", "")
+            self.fresh = True
         if self.locked:                        # keep them on screen without a blink
+            self._open(tail)
             self.emit("partial", self.clean(" ".join(self.locked)))
 
     def feed(self, x):
@@ -195,7 +253,11 @@ class Engine:
             while not self.vad.empty():
                 self.vad.pop()
             self.buf = np.concatenate([self.buf, w])
+            self.clock += len(w)
             now = self.vad.is_speech_detected()
+            if now and not self.speaking and self.ended is not None:
+                # speech is noticed 0.2 s after it starts, and its end 0.8 s late
+                self.pause = max(0.0, (self.clock - self.ended) / RATE + 0.6)
             if self.speaking and not now:
                 self.flush()
             elif not self.speaking and not now:
@@ -217,8 +279,12 @@ class Engine:
             cut = self._cut(r, secs)
             if cut:
                 k, at = cut
-                self._final("".join(r.tokens[:k]), "".join(r.tokens[k:]))
-                self.buf = self.buf[int(at * RATE):]
+                n = int(at * RATE)
+                self._final("".join(r.tokens[:k]), "".join(r.tokens[k:]),
+                            self.buf[:n], self.buf[n:],
+                            max(0.0, r.timestamps[k] - r.timestamps[k - 1] - 0.25)
+                            if k < len(r.timestamps) else 0.0)
+                self.buf = self.buf[n:]
                 self.last_len = 0
                 return
         if self.live:
@@ -243,10 +309,11 @@ class Engine:
 
     def flush(self):
         # only real speech: given silence, the model makes up a word
+        heard = self.buf[PREROLL:-int(0.7 * RATE)]   # without the quiet around it
         if self.speaking and len(self.buf) > 0.3 * RATE:
-            self._final(self.decode(self.buf).text)
+            self._final(self.decode(self.buf).text, audio=heard)
         elif self.locked:
-            self._final("")
+            self._final("", audio=heard)
         self.buf = self.buf[:0]
         self.last_len = 0
         self.locked, self.before = [], []
@@ -281,6 +348,20 @@ class Worker(threading.Thread):
         self.q = queue.Queue()
         self.stop_flag = threading.Event()
         self.level = 0.0
+        self.hold = None          # what to note while singing, so it isn't captioned
+        self.held = False
+
+    def hear(self, x):
+        """Pass sound on to the engine, unless there is singing."""
+        if self.hold and not self.held:
+            self.engine.flush()                # finish what was being said
+            self.ui.put(("phrase", (99.0, False)))
+            self.ui.put(("final", self.hold))
+        elif self.held and not self.hold:
+            self.engine.reset()
+        self.held = bool(self.hold)
+        if not self.held:
+            self.engine.feed(x)
 
     def mono(self, data):
         if data.shape[1] < 2 or self.channel == "Left":
@@ -329,7 +410,7 @@ class Worker(threading.Thread):
                 self.ui.put(("status", "Listening"))
                 while not self.stop_flag.is_set():
                     try:
-                        self.engine.feed(self.take(rs, 3))
+                        self.hear(self.take(rs, 3))
                     except queue.Empty:
                         raise RuntimeError("no audio is arriving") from None
             except Exception as e:
@@ -360,12 +441,12 @@ class Worker(threading.Thread):
                     d = f.read(n, dtype="float32", always_2d=True)
                     if not len(d):
                         if not self.q.empty():
-                            self.engine.feed(self.take(rs, 1))
+                            self.hear(self.take(rs, 1))
                         return
                     self.q.put(d)
                     sent += 1
                 if not self.q.empty():
-                    self.engine.feed(self.take(rs, 1))
+                    self.hear(self.take(rs, 1))
                 time.sleep(0.05)
 
 
@@ -425,7 +506,7 @@ class Doc:
     def add(self, text, gap):
         with self.cond:
             self.live = ""
-            line = dict(id=len(self.lines), text=text, gap=gap, by="",
+            line = dict(id=len(self.lines), text=text, heard=text, gap=gap, by="",
                         at=f"{dt.datetime.now():%H:%M:%S}", rev=self._bump())
             self.lines.append(line)
             return line["id"]
@@ -785,10 +866,44 @@ def blend(a, b, part):
     return "#" + "".join(f"{round(x + (y - x) * part):02x}" for x, y in zip(a, b))
 
 
+# Ways a speaker often opens a new thought.
+TURN = re.compile(r"(now|so then|but now|let's|let us|turn (with me |now )?to|first of all|first|"
+                  r"second|third|secondly|thirdly|finally|lastly|in closing|in conclusion|"
+                  r"another|next|as we close|today|this morning|good morning)\b", re.I)
+
+
+class Paragraphs:
+    """Decides where a new paragraph starts, going by how this speaker pauses."""
+    SHORT, USUAL, LONG = 120, 350, 700        # letters
+    ENOUGH = 1000                             # by now, any sentence end will do
+
+    def __init__(self):
+        self.pauses, self.pause, self.other = [], 99.0, False
+
+    def phrase(self, pause, other):
+        self.pause, self.other = pause, other
+        if 0.8 <= pause < 8:
+            self.pauses = [*self.pauses, pause][-40:]
+
+    def starts(self, length, done, text):
+        """Should a paragraph start here? length is the letters in the one so far."""
+        if self.other:
+            return True
+        if not done:
+            return False
+        if length > self.ENOUGH:
+            return True
+        usual = float(np.percentile(self.pauses, 35)) if len(self.pauses) >= 6 else 1.1
+        need = min(2.4, max(1.5, 1.5 * usual))
+        if length < self.SHORT:
+            return self.pause > 4
+        need = float(np.interp(length, (self.SHORT, self.USUAL, self.LONG),
+                               (1.35 * need, need, 0.8)))
+        return self.pause * (1.5 if TURN.match(text) else 1) >= need
+
+
 class CaptionText:
     """Captions that flow as paragraphs, glide upward, and can be edited while they run."""
-    PARAGRAPH = 500       # start a new paragraph after about this many letters
-    PAUSE = 5.0           # ...or after this many quiet seconds
     FADE = 7              # the newest letters fade in over this many
     KEEP = 1500           # paragraphs kept for scrolling back
 
@@ -958,10 +1073,11 @@ class CaptionText:
             self.text.delete("1.0", "end")
             self.text.mark_set("live", "1.0")
         self.shown = []
-        self.length, self.when, self.gap = 0, 0.0, None
+        self.length, self.gap = 0, None
+        self.paras = Paragraphs()
         self.live_again()
 
-    def show(self, kind, text, line=None, typed=None, solid=0):
+    def show(self, kind, text, line=None, typed=None, solid=0, ahead=""):
         """Draw a phrase at the bottom. Returns (gap, text) as drawn.
 
         typed is how far the writing has come, in letters; the last few are still fading
@@ -971,16 +1087,15 @@ class CaptionText:
         t = self.text
         before = t.get("live linestart", "live").rstrip()[-1:]
         first = t.compare("live", "==", "1.0")
-        done = before in (".", "?", "!", "")
+        done = before in (".", "?", "!", ")", "")
         if text and self.gap is None:          # decide once per phrase how it joins on
             if first or t.get("live-1c") == "\n":
                 self.gap = ""
-            elif done and (self.length > self.PARAGRAPH
-                           or time.monotonic() - self.when > self.PAUSE):
+            elif self.paras.starts(self.length, done, ahead or text):
                 self.gap, self.length = "\n", 0
             else:
                 self.gap = "" if t.get("live-1c").isspace() else " "
-        if text and not done and not first:
+        if text and not done and not first and self.gap != "\n":
             word = text.split(" ", 1)[0]       # the same sentence is carrying on
             if word.istitle() and word.lower() in SMALL:
                 text = text[0].lower() + text[1:]
@@ -1013,7 +1128,6 @@ class CaptionText:
                         t.mark_gravity(name, "left")
                         self.shown.append(line)
                     t.mark_set("live", "end-1c")
-                    self.when = time.monotonic()
                     self.length += len(text)
                 self.gap = None
                 extra = int(t.index("end-1c").split(".")[0]) - self.KEEP
@@ -1064,12 +1178,50 @@ class CaptionText:
         t.after(2500, lambda: t.tag_remove("fixed", "1.0", "end"))
 
 
+class Songs:
+    """Words of songs, one text file each, with an empty line between verses."""
+
+    def __init__(self, folder):
+        self.folder = folder / "Songs"
+
+    def names(self):
+        try:
+            return sorted((f.stem for f in self.folder.glob("*.txt")), key=str.lower)
+        except OSError:
+            return []
+
+    def read(self, name):
+        raw = (self.folder / f"{name}.txt").read_bytes()
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:             # saved by an older Windows program
+            return raw.decode("cp1252", "replace")
+
+    def verses(self, name):
+        parts = re.split(r"\n[ \t]*\n", self.read(name).replace("\r\n", "\n").replace("\r", "\n"))
+        return [v.strip() for v in parts if v.strip()]
+
+    def save(self, name, words, old=None):
+        """Returns the name it was saved under."""
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", " ".join(name.split())).strip(" .")[:80]
+        if not name or not words.strip():
+            raise ValueError("Give the song a name and its words.")
+        if name != old and (self.folder / f"{name}.txt").exists():
+            raise ValueError("There is already a song with that name.")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / f"{name}.txt").write_text(words.strip() + "\n", encoding="utf-8")
+        if old and name.lower() != old.lower():
+            (self.folder / f"{old}.txt").unlink(missing_ok=True)
+        return name
+
+
 class App:
     """One window: the captions, with every control in the sidebar."""
-    BG, KEY, HOVER = "#17191d", "#2a2e35", "#3a404a"
-    INK, DIM, BLUE = "#eceef1", "#a0a7b1", "#2563eb"
+    BG, CARD, KEY, HOVER = "#13161b", "#1c2027", "#2b313b", "#3a4250"
+    INK, DIM, BLUE = "#e8eaee", "#949dab", "#2563eb"
     GREEN, RED = "#15803d", "#b91c1c"
-    W = 340
+    W, PAD = 360, 16
+    ROOM = W - 4 * PAD        # width inside a section
 
     def __init__(self, tk, ttk, filedialog, messagebox):
         self.tk, self.messagebox = tk, messagebox
@@ -1078,7 +1230,8 @@ class App:
         self.engines = {}
         self.again = self.updated = False
         self.why = ""
-        self.alert = self.share = self.later = None
+        self.alert = self.share = self.later = self.hold = None
+        self.verses = []
         self.doc = Doc(lambda line: self.events.put(("fixed", line)))
         self.me = ("Church PC", "here")
         self.typed, self.before, self.undos, self.offers = 0.0, {}, [], []
@@ -1121,6 +1274,7 @@ class App:
         self.hold_b.place(relx=1.0, rely=1.0, x=-14, y=-12, anchor="se")
         self.hold_b.configure(width=9)
         self.build_offer(r)
+        self.build_song()
         self.tab = tk.Button(r, text="\u2630", font=("Segoe UI", 16), bd=0, width=3,
                              highlightthickness=0, takefocus=0,
                              command=lambda: self.sidebar(True))
@@ -1134,8 +1288,8 @@ class App:
         t.bind("<Escape>", lambda _e: self.done_editing())
         r.bind("<F11>", lambda _e: r.attributes("-fullscreen", not r.attributes("-fullscreen")))
         r.bind("<Escape>", lambda _e: r.attributes("-fullscreen", False))
-        for key, way in (("<Prior>", -1), ("<Next>", 1)):
-            r.bind(key, lambda e, way=way: e.widget is not t and self.caps.page(way))
+        for key, way in (("<Prior>", -1), ("<Next>", 1), ("<Left>", -1), ("<Right>", 1)):
+            r.bind(key, lambda e, way=way: self.turn(e, way))
         self.sidebar(True)
         self.style()
         self.inputs()
@@ -1143,6 +1297,7 @@ class App:
             self.sharing(True)
         self.load(self.model)
         self.look()
+        self.get_voices()
         r.after(50, self.poll)
 
     # window -----------------------------------------------------------
@@ -1196,9 +1351,9 @@ class App:
 
     def switch(self, parent, text, get, flip):
         """An on/off switch with its label."""
-        f = self.tk.Frame(parent, bg=self.BG, cursor="hand2")
-        f.pack(fill="x", pady=5)
-        self.tk.Label(f, text=text, bg=self.BG, fg=self.INK, anchor="w",
+        f = self.tk.Frame(parent, bg=self.CARD, cursor="hand2")
+        f.pack(fill="x")
+        self.tk.Label(f, text=text, bg=self.CARD, fg=self.INK, anchor="w",
                       font=("Segoe UI", 10)).pack(side="left")
         c = self.tk.Canvas(f, width=40, height=20, bg=self.KEY, highlightthickness=0)
         c.pack(side="right")
@@ -1229,19 +1384,29 @@ class App:
         return m
 
     def build_side(self, r):
-        tk = self.tk
+        tk, pad = self.tk, self.PAD
         self.side = tk.Frame(r, bg=self.BG, width=self.W)
         self.side.pack_propagate(False)
-        # Bottom row stays put; the rest can be wheel-scrolled on a small screen.
-        foot = tk.Frame(self.side, bg=self.BG, padx=20, pady=12)
+        # The top and bottom stay put; the rest can be wheel-scrolled on a small screen.
+        head = tk.Frame(self.side, bg=self.BG, padx=pad)
+        head.pack(side="top", fill="x", pady=(14, 12))
+        self.key(head, "\u2715", lambda: self.sidebar(False), self.BG, self.DIM, 11,
+                 side="right", anchor="n")
+        tk.Label(head, text="Church Captions", bg=self.BG, fg="white", anchor="w",
+                 font=("Segoe UI", 15, "bold")).pack(fill="x")
+        tk.Label(head, text=f"Version {version()}", bg=self.BG, fg=self.DIM, anchor="w",
+                 font=("Segoe UI", 9)).pack(fill="x")
+        tk.Frame(self.side, bg=self.KEY, height=1).pack(side="top", fill="x")
+        foot = tk.Frame(self.side, bg=self.BG, padx=pad, pady=12)
         foot.pack(side="bottom", fill="x")
+        tk.Frame(self.side, bg=self.KEY, height=1).pack(side="bottom", fill="x")
         self.key(foot, "Transcripts", self.open_folder, side="left", fill="x", expand=True,
                  padx=(0, 4))
         self.key(foot, "Clear screen", self.clear, side="left", fill="x", expand=True,
                  padx=(4, 0))
         can = tk.Canvas(self.side, bg=self.BG, highlightthickness=0, width=self.W)
         can.pack(fill="both", expand=True)
-        s = tk.Frame(can, bg=self.BG, padx=20, pady=10)
+        s = tk.Frame(can, bg=self.BG, padx=pad, pady=14)
         can.create_window(0, 0, window=s, anchor="nw", width=self.W)
         s.bind("<Configure>", lambda _e: can.configure(scrollregion=can.bbox("all")))
 
@@ -1250,20 +1415,19 @@ class App:
                 can.yview_scroll(-1 if e.delta > 0 else 1, "units")
 
         def section(text):
-            tk.Frame(s, bg="#2a2e35", height=1).pack(fill="x", pady=(13, 9))
-            tk.Label(s, text=text, bg=self.BG, fg="white", anchor="w",
-                     font=("Segoe UI", 11, "bold")).pack(fill="x", pady=(0, 5))
+            """A heading in capitals over a panel. Returns the panel."""
+            tk.Label(s, text=text.upper(), bg=self.BG, fg=self.DIM, anchor="w",
+                     font=("Segoe UI", 9, "bold")).pack(fill="x", pady=(16, 5))
+            f = tk.Frame(s, bg=self.CARD, padx=pad, pady=12)
+            f.pack(fill="x")
+            return f
 
-        def gap(n=6):
-            tk.Frame(s, bg=self.BG, height=n).pack()
+        def label(parent, text, top=10):
+            tk.Label(parent, text=text, bg=self.CARD, fg=self.DIM, anchor="w",
+                     font=("Segoe UI", 9)).pack(fill="x", pady=(top, 3))
 
-        head = tk.Frame(s, bg=self.BG)
-        head.pack(fill="x", pady=(0, 8))
-        tk.Label(head, text="Church Captions", bg=self.BG, fg="white",
-                 font=("Segoe UI", 14, "bold")).pack(side="left")
-        tk.Label(head, text=f"version {version()}", bg=self.BG, fg=self.DIM,
-                 font=("Segoe UI", 10)).pack(side="left", padx=(8, 0), pady=(4, 0))
-        self.key(head, "\u2715", lambda: self.sidebar(False), self.BG, self.DIM, side="right")
+        def gap(parent, n=10):
+            tk.Frame(parent, bg=self.CARD, height=n).pack()
 
         self.notice = tk.Frame(s, bg=self.BLUE, padx=12, pady=10)
         self.news = tk.Label(self.notice, bg=self.BLUE, fg="white", anchor="w",
@@ -1278,19 +1442,23 @@ class App:
         self.go = self.key(s, "Start captions", self.toggle, self.GREEN, "white", 13, True)
         self.go.configure(state="disabled", pady=10)
         self.status = tk.Label(s, bg=self.BG, fg=self.DIM, anchor="w", justify="left",
-                               wraplength=self.W - 44, font=("Segoe UI", 10))
-        self.status.pack(fill="x", pady=(7, 0))
+                               wraplength=self.W - 2 * pad - 4, font=("Segoe UI", 10))
+        self.status.pack(fill="x", pady=(8, 0))
 
-        section("Sound")
-        self.input_m = self.menu(s, self.input, self.inputs)
+        c = section("Sound")
+        label(c, "Input", 0)
+        self.input_m = self.menu(c, self.input, self.inputs)
         self.input_m.pack(fill="x")
-        self.meter = tk.Canvas(s, height=6, width=self.W - 40, bg=self.KEY, highlightthickness=0)
-        self.meter.pack(fill="x", pady=8)
+        label(c, "Level")
+        self.meter = tk.Canvas(c, height=6, width=self.ROOM, bg=self.KEY, highlightthickness=0)
+        self.meter.pack(fill="x")
         self.bar = self.meter.create_rectangle(0, 0, 0, 6, fill="#22c55e", width=0)
-        self.channel_b = self.choices(s, ("Both", "Left", "Right"), self.set_channel)
+        label(c, "Channel")
+        self.channel_b = self.choices(c, ("Both", "Left", "Right"), self.set_channel)
 
-        section("Text")
-        f = tk.Frame(s, bg=self.KEY)
+        c = section("Text")
+        label(c, "Size", 0)
+        f = tk.Frame(c, bg=self.KEY)
         f.pack(fill="x")
         for i in range(3):
             f.columnconfigure(i, weight=1, uniform="x")
@@ -1303,16 +1471,18 @@ class App:
                 b = tk.Label(f, textvariable=self.size, bg=self.KEY, fg=self.INK,
                              font=("Segoe UI", 12, "bold"))
                 b.grid(row=0, column=i, sticky="nsew")
-        gap()
+        label(c, "Font")
         self.font_v = tk.StringVar(value=self.font)
-        m = self.menu(s, self.font_v)
+        m = self.menu(c, self.font_v)
         for name in FONTS:
             m.list.add_command(label=name, command=lambda n=name: self.set_look(font=n))
         m.pack(fill="x")
-        gap()
-        self.weight_b = self.choices(s, WEIGHTS, lambda w: self.set_look(weight=w))
-        gap(8)
-        f = tk.Frame(s, bg=self.BG)
+        label(c, "Thickness")
+        self.weight_b = self.choices(c, WEIGHTS, lambda w: self.set_look(weight=w))
+
+        c = section("Display")
+        label(c, "Colors", 0)
+        f = tk.Frame(c, bg=self.CARD)
         f.pack(fill="x")
         self.swatch = {}
         for i, (name, (bg, fg)) in enumerate(THEMES.items()):
@@ -1320,27 +1490,38 @@ class App:
             edge = self.swatch[name] = tk.Frame(f, padx=2, pady=2)
             edge.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 3, 0 if i == 3 else 3))
             self.key(edge, "Aa", lambda n=name: self.set_look(theme=n), bg, fg, 13)
-        gap(8)
-        self.choices(s, ("Narrow", "Medium", "Wide"), self.set_column)
-        tk.Label(s, text="Or drag the lines beside the text.", bg=self.BG, fg=self.DIM,
-                 anchor="w", font=("Segoe UI", 9)).pack(fill="x", pady=(3, 0))
-        gap(2)
-        self.switch(s, "Show words as they are spoken", lambda: self.live, self.set_live)
+        label(c, "Column width (or drag the lines beside the text)")
+        self.choices(c, ("Narrow", "Medium", "Wide"), self.set_column)
+        gap(c, 12)
+        self.switch(c, "Show words as they are spoken", lambda: self.live, self.set_live)
 
-        section("Speech model")
-        self.model_b = self.choices(s, ("Parakeet", "Whisper"), self.set_model)
-        self.get_b = self.key(s, "Install Whisper...", self.get_whisper, pady=(6, 0), fill="x")
+        c = section("Songs")
+        self.song_v = tk.StringVar()
+        self.song_m = self.menu(c, self.song_v, self.list_songs)
+        self.song_m.pack(fill="x")
+        self.sing_b = self.key(c, "Show lyrics", self.sing, bold=True, pady=(6, 0), fill="x")
+        f = tk.Frame(c, bg=self.CARD)
+        f.pack(fill="x", pady=(6, 0))
+        self.key(f, "Add song", lambda: self.edit_song(None), side="left", fill="x",
+                 expand=True, padx=(0, 3))
+        self.key(f, "Edit song", lambda: self.edit_song(self.song_v.get()), side="left",
+                 fill="x", expand=True, padx=(3, 0))
+        label(c, "Captions wait while a song is showing.", 8)
+
+        c = section("Speech model")
+        self.model_b = self.choices(c, ("Parakeet", "Whisper"), self.set_model)
+        self.get_b = self.key(c, "Install Whisper...", self.get_whisper, pady=(6, 0), fill="x")
         self.get_b.pack_forget()
-        self.model_t = tk.Label(s, bg=self.BG, fg="#fca5a5", anchor="w", justify="left",
-                                wraplength=self.W - 44, font=("Segoe UI", 10))
+        self.model_t = tk.Label(c, bg=self.CARD, fg="#fca5a5", anchor="w", justify="left",
+                                wraplength=self.ROOM - 4, font=("Segoe UI", 10))
 
-        section("Editing")
-        tk.Label(s, text="Click anywhere in the captions and type.", bg=self.BG, fg=self.DIM,
-                 anchor="w", font=("Segoe UI", 10)).pack(fill="x")
-        self.share_d = self.switch(s, "Edit from another computer", lambda: bool(self.share),
+        c = section("Editing")
+        self.share_d = self.switch(c, "Edit from another computer", lambda: bool(self.share),
                                    self.flip_share)
-        self.share_t = tk.Label(s, bg=self.KEY, fg="white", justify="left", anchor="w",
+        self.share_f = c.winfo_children()[0]
+        self.share_t = tk.Label(c, bg=self.KEY, fg="white", justify="left", anchor="w",
                                 padx=10, pady=8, font=("Segoe UI", 11, "bold"))
+        label(c, "To edit here, click in the captions and type.", 8)
 
         def bind(w):
             w.bind("<MouseWheel>", wheel)
@@ -1463,7 +1644,7 @@ class App:
                 self.say(f"Couldn't turn on editing: {e}")
                 return
             self.share_t["text"] = f"Open {Share.address()}\nPIN {pin}"
-            self.share_t.pack(fill="x", pady=(4, 0))
+            self.share_t.pack(fill="x", pady=(8, 0), after=self.share_f)
         else:
             self.share.close()
             self.share = None
@@ -1488,9 +1669,172 @@ class App:
         self.tab.configure(bg=color or bg, fg="white" if color else fg,
                            activebackground="#6b7280", activeforeground="white")
 
+    # songs ------------------------------------------------------------
+    ANY = "No lyrics, just say Singing"
+
+    def list_songs(self):
+        """Fill the song list. Runs each time it is opened."""
+        names = self.songs.names()
+        if self.song_v.get() not in names:
+            self.song_v.set(self.ANY)
+        m = self.song_m.list
+        m.delete(0, "end")
+        for n in [self.ANY, *names]:
+            m.add_command(label=n if len(n) < 45 else n[:42] + "...",
+                          command=lambda n=n: self.pick_song(n))
+
+    def pick_song(self, name):
+        self.song_v.set(name)
+        if self.verses:                        # already singing: go to the new one
+            self.sing()
+
+    def build_song(self):
+        """The page of lyrics that covers the captions, and the form to add a song."""
+        tk = self.tk
+        self.songs, self.verses, self.verse = Songs(self.folder()), [], 0
+        self.song_f = tk.Frame(self.caps.frame, bd=0)
+        self.song_t = tk.Label(self.song_f, bd=0, justify="center")
+        self.song_t.place(relx=0.5, rely=0.46, anchor="center")
+        self.song_n = tk.Label(self.song_f, bd=0, font=("Segoe UI", 11))
+        self.song_n.place(x=20, y=14, anchor="nw")
+        f = self.song_k = tk.Frame(self.song_f)
+        f.place(relx=0.5, rely=1.0, y=-12, anchor="s")
+        self.song_b = [
+            self.key(f, text, cmd, size=12, bold=True, side="left", padx=4)
+            for text, cmd in (("Previous", lambda: self.step(-1)), ("Next", lambda: self.step(1)),
+                              ("Back to captions", self.sung))]
+        self.song_f.bind("<Configure>", lambda _e: self.lyrics())
+
+        g = self.form = tk.Frame(self.caps.frame, bg=self.BG, padx=30, pady=22)
+        self.form_h = tk.Label(g, bg=self.BG, fg="white", anchor="w",
+                               font=("Segoe UI", 15, "bold"))
+        self.form_h.pack(fill="x", pady=(0, 10))
+
+        def words(text):
+            tk.Label(g, text=text, bg=self.BG, fg=self.DIM, anchor="w",
+                     font=("Segoe UI", 10)).pack(fill="x", pady=(6, 3))
+        box = dict(bg=self.KEY, fg="white", insertbackground="white", bd=0,
+                   highlightthickness=0, font=("Segoe UI", 13))
+        words("Name")
+        self.form_n = tk.Entry(g, **box)
+        self.form_n.pack(fill="x", ipady=7)
+        words("Words. Leave an empty line between verses; each part is shown by itself.")
+        k = tk.Frame(g, bg=self.BG)
+        k.pack(side="bottom", fill="x", pady=(12, 0))
+        self.key(k, "Save song", self.save_song, self.BLUE, "white", 11, True, side="left",
+                 padx=(0, 6))
+        self.key(k, "Cancel", self.close_form, size=11, side="left")
+        self.form_e = tk.Label(k, bg=self.BG, fg="#fca5a5", font=("Segoe UI", 11))
+        self.form_e.pack(side="left", padx=12)
+        self.form_t = tk.Text(g, wrap="word", width=1, height=1, padx=10, pady=8, undo=True, **box)
+        self.form_t.pack(fill="both", expand=True)
+        self.list_songs()
+
+    def edit_song(self, name):
+        words = ""
+        if name is not None:
+            if name not in self.songs.names():
+                self.say("Pick a song from the list first, then press Edit song.")
+                return
+            words = self.songs.read(name)
+        self.old_song = name
+        self.form_h["text"] = "Edit song" if name else "Add a song"
+        self.form_e["text"] = ""
+        self.form_n.delete(0, "end")
+        self.form_n.insert(0, name or "")
+        self.form_t.delete("1.0", "end")
+        self.form_t.insert("1.0", words)
+        self.form.place(x=0, y=0, relwidth=1, relheight=1)
+        self.form.lift()
+        self.form_n.focus_set()
+
+    def close_form(self):
+        self.form.place_forget()
+        self.root.focus_set()
+
+    def save_song(self):
+        try:
+            name = self.songs.save(self.form_n.get(), self.form_t.get("1.0", "end"),
+                                   self.old_song)
+        except (ValueError, OSError) as e:
+            self.form_e["text"] = str(e)
+            return
+        self.close_form()
+        self.pick_song(name)
+
+    def sing(self):
+        """Show the song, and hold the captions so singing isn't written down wrong."""
+        name = self.song_v.get()
+        known = name in self.songs.names()
+        try:
+            self.verses = (self.songs.verses(name) if known else []) or ["\u266a  Singing  \u266a"]
+        except OSError as e:
+            self.say(f"Couldn't open that song: {e}")
+            return
+        self.verse = 0
+        self.song_n["text"] = name if known else ""
+        self.close_form()
+        self.song_f.place(x=0, y=0, relwidth=1, relheight=1)
+        self.song_f.lift()
+        self.lyrics()
+        self.hold = f"(Singing: {name})" if known else "(Singing)"
+        if self.worker:
+            self.worker.hold = self.hold
+        self.sidebar(False)
+        self.root.focus_set()
+
+    def step(self, way):
+        self.verse = max(0, min(len(self.verses) - 1, self.verse + way))
+        self.lyrics()
+
+    def sung(self):
+        """The song is over: back to live captions."""
+        self.verses, self.hold = [], None
+        if self.worker:
+            self.worker.hold = None
+        self.song_f.place_forget()
+        self.caps.live_again()
+
+    def turn(self, e, way):
+        """Page keys and arrows: verses while singing, otherwise scrolling."""
+        if e.widget in (self.form_n, self.form_t):
+            return
+        if self.verses:
+            self.step(way)
+        elif e.widget is not self.caps.text and e.keysym in ("Prior", "Next"):
+            self.caps.page(way)
+
+    def lyrics(self):
+        """Draw the verse as large as fits, up to a little over the caption size."""
+        if not self.verses:
+            return
+        w, h = self.song_f.winfo_width() - 80, self.song_f.winfo_height() - 150
+        if w < 100 or h < 60:
+            return
+        bg, fg = THEMES[self.theme]
+        soft = "#2f333a" if self.theme.endswith("dark") else "#ddd5c3"
+        for x in (self.song_f, self.song_t, self.song_n, self.song_k):
+            x.configure(bg=bg)
+        self.song_t["fg"] = fg
+        self.song_n["fg"] = self.caps.faint if self.theme.endswith("light") else "#7d8590"
+        size = max(20, int(self.size.get() * 1.2))
+        while True:
+            self.song_t.configure(text=self.verses[self.verse], wraplength=w,
+                                  font=caption_font(self.font, self.weight, size))
+            if size <= 12 or (self.song_t.winfo_reqheight() <= h
+                              and self.song_t.winfo_reqwidth() <= w + 4):
+                break
+            size = max(12, int(size * 0.93))
+        n = len(self.verses)
+        for b, on in zip(self.song_b, (self.verse > 0, self.verse < n - 1, True)):
+            self.paint(b, soft, fg)
+            b["state"] = "normal" if on else "disabled"
+        self.song_b[1]["text"] = f"Next ({self.verse + 1} of {n})" if n > 1 else "Next"
+
     # look -------------------------------------------------------------
     def style(self):
         self.caps.style(self.size.get(), self.theme, self.font, self.weight)
+        self.lyrics()
         self.root.configure(bg=THEMES[self.theme][0])
         self.font_v.set(self.font)
         for group, on in ((self.weight_b, self.weight), (self.channel_b, self.channel),
@@ -1499,7 +1843,7 @@ class App:
                 self.paint(b, self.BLUE if name == on else self.KEY,
                            "white" if name == on else self.INK)
         for name, edge in self.swatch.items():
-            edge["bg"] = "#60a5fa" if name == self.theme else self.BG
+            edge["bg"] = "#60a5fa" if name == self.theme else self.CARD
         self.flag(self.alert)
         self.show_hold()
         dark_title(self.root, self.theme in ("soft dark", "dark"))
@@ -1566,6 +1910,16 @@ class App:
         if not self.updated:
             threading.Thread(target=work, daemon=True).start()
             self.root.after(6 * 3600 * 1000, self.look)
+
+    def get_voices(self):
+        """Fetch the voice file quietly when there is internet. Captions work without it."""
+        def work():
+            try:
+                voices.fetch()
+            except OSError:
+                pass
+        if not voices.FILE.exists():
+            threading.Thread(target=work, daemon=True).start()
 
     def dismiss(self):
         self.notice.pack_forget()
@@ -1721,6 +2075,11 @@ class App:
         if sys.platform == "win32":
             os.startfile(self.folder())
 
+    @staticmethod
+    def saved(line):
+        """A line as the transcript has it, with an empty line between paragraphs."""
+        return ("\n" if line["gap"] == "\n" else "") + f"[{line['at']}] {line['text']}\n"
+
     def write(self, line):
         """Save one finished line."""
         if not line["text"]:
@@ -1730,7 +2089,7 @@ class App:
                 name = dt.datetime.now().strftime("%Y-%m-%d %H%M%S") + ".txt"
                 self.transcript = self.folder() / name
             with open(self.transcript, "a", encoding="utf-8") as f:
-                f.write(f"[{line['at']}] {line['text']}\n")
+                f.write(self.saved(line))
         except OSError as e:
             self.status["text"] = f"Captions are running, but the transcript can't be saved: {e}"
 
@@ -1741,10 +2100,15 @@ class App:
         try:
             new = self.transcript.with_suffix(".new")
             with self.doc.cond:
-                text = "".join(f"[{ln['at']}] {ln['text']}\n" for ln in self.doc.lines
-                               if ln["text"])
+                text = "".join(self.saved(ln) for ln in self.doc.lines if ln["text"])
+                fixed = [ln for ln in self.doc.lines if ln["text"] != ln["heard"]]
+                notes = "".join(f"[{ln['at']}]\nHeard:   {ln['heard']}\n"
+                                f"Changed: {ln['text'] or '(removed)'}\n\n" for ln in fixed)
             new.write_text(text, encoding="utf-8")
             new.replace(self.transcript)
+            log = self.transcript.with_name(self.transcript.stem + " corrections.txt")
+            if notes or log.exists():
+                log.write_text(notes, encoding="utf-8")
         except OSError as e:
             self.status["text"] = f"The correction couldn't be saved to the transcript: {e}"
 
@@ -1779,13 +2143,17 @@ class App:
             self.rate = 0.0
             return
         # Aim to finish just as the next words arrive, easing between speeds.
-        waiting = sum(len(p[1]) for p in self.pace) - self.out
+        waiting = sum(len(p[1]) for p in self.pace if p[0] != "phrase") - self.out
         goal = max(22.0, waiting / max(0.3, self.every))
         self.rate += (goal - self.rate) * min(1.0, gone * 9)
         move = gone * self.rate
         fade = self.caps.FADE
         while self.pace:
             kind, text = self.pace[0]
+            if kind == "phrase":
+                self.caps.paras.phrase(*text)
+                self.pace.pop(0)
+                continue
             # A phrase with another behind it doesn't wait for its last letters to fade in.
             end = len(text) + (fade if len(self.pace) == 1 else 0)
             step = min(move, max(0.0, end - self.out))
@@ -1795,8 +2163,8 @@ class App:
                 n = int(self.out)
                 stop = text.find(" ", n)
                 part = text if stop < 0 else text[:stop]
-                self.doc.set_live(self.caps.show("partial", part, typed=n,
-                                                 solid=self.solid)[1])
+                self.doc.set_live(self.caps.show("partial", part, typed=n, solid=self.solid,
+                                                 ahead=text)[1])
                 return
             if kind == "final":
                 self.pace.pop(0)
@@ -1812,7 +2180,9 @@ class App:
 
     def flush_words(self):
         for kind, text in self.pace:
-            if kind == "final":
+            if kind == "phrase":
+                self.caps.paras.phrase(*text)
+            elif kind == "final":
                 self.finish(text)
         self.pace, self.out = [], 0.0
 
@@ -1843,6 +2213,7 @@ class App:
         self.again = False
         self.slow = 0.0
         self.worker = Worker(self.engine, self.events, self.input.get(), self.channel, self.wav)
+        self.worker.hold = self.hold
         self.worker.start()
         keep_awake(True)
         self.paint(self.go, self.RED, "white")
@@ -1885,7 +2256,7 @@ class App:
         try:
             while True:
                 kind, val = self.events.get_nowait()
-                if kind in ("partial", "final"):
+                if kind in ("phrase", "partial", "final"):
                     self.queue_words(kind, val)
                 elif kind == "fixed":
                     self.caps.fix(val["id"], val["text"])
@@ -1923,7 +2294,7 @@ class App:
             self.done_editing()
         lv = self.worker.level if self.worker else 0.0
         db = 20 * np.log10(max(lv, 1e-4))
-        self.meter.coords(self.bar, 0, 0, int((self.W - 40) * max(0, min(1, (db + 60) / 60))), 6)
+        self.meter.coords(self.bar, 0, 0, int(self.ROOM * max(0, min(1, (db + 60) / 60))), 6)
         self.meter.itemconfigure(self.bar, fill="#ef4444" if lv > 0.98 else "#22c55e")
         self.root.after(15, self.poll)
 
@@ -1936,7 +2307,7 @@ class App:
             self.worker.join(5)
         while not self.events.empty():        # keep the last words
             kind, val = self.events.get_nowait()
-            if kind == "final":
+            if kind in ("phrase", "final"):
                 self.queue_words(kind, val)
             elif kind == "fixed":
                 self.caps.fix(val["id"], val["text"], False)

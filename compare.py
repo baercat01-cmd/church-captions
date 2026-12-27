@@ -62,6 +62,7 @@ class WhisperEngine(c.Engine):
         v.silero_vad.max_speech_duration = 3600
         v.sample_rate = c.RATE
         self.vad = c.sherpa_onnx.VoiceActivityDetector(v, buffer_size_in_seconds=60)
+        self.voices = c.voices.Voices()
         self.closing = False
 
     def reset(self):
@@ -292,7 +293,9 @@ class App:
                 who, val = self.events.get_nowait()
                 if who in self.text:
                     kind, text = val
-                    if kind == "partial":
+                    if kind == "phrase":
+                        self.text[who].paras.phrase(*text)
+                    elif kind == "partial":
                         latest[who] = text
                     elif kind == "final":
                         latest.pop(who, None)

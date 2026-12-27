@@ -38,6 +38,17 @@ USE IT (no internet needed)
    F11 fills the screen with no title bar; Esc brings it back.
 7. Scroll up any time to read earlier text. "Jump to live" goes back.
 
+SONGS
+Captions can't follow singing well, so show the real words instead.
+1. In the sidebar under Songs, press Add song. Type or paste the words, with an
+   empty line between verses, and save.
+2. When the song starts, pick it and press Show lyrics. Use Next and Previous,
+   or the arrow keys. Captions wait while it shows.
+3. Press Back to captions when people start talking again.
+With no song picked, the screen just says Singing.
+Songs are text files in Documents > Church Captions > Songs. Copy that folder to
+put the same songs on another computer.
+
 FIXING MISTAKES DURING THE SERVICE
 On this computer: click in the captions and type, like a document. Ctrl+Z undoes.
 On another computer on the same Wi-Fi:
@@ -56,7 +67,9 @@ IF SOMETHING IS WRONG
 - A name is always wrong: add it to "word fixes.txt" in the folder
   %LOCALAPPDATA%\ChurchCaptions  (paste that into File Explorer).
 
-Transcripts are saved in Documents > Church Captions.
+Transcripts are saved in Documents > Church Captions. If anything was corrected,
+a "corrections" file beside the transcript lists what was heard and the fix.
 Captions are not perfect. Watch them during the first few services.
 
 Speech model: NVIDIA Parakeet TDT 0.6B v2 (CC-BY-4.0), run with sherpa-onnx.
+Voice matching: WeSpeaker ResNet34-LM, trained on VoxCeleb (CC-BY-4.0).
