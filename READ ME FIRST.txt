@@ -38,6 +38,13 @@ USE IT (no internet needed)
    F11 fills the screen with no title bar; Esc brings it back.
 7. Scroll up any time to read earlier text. "Jump to live" goes back.
 
+COPIES OF THE TRANSCRIPTS
+In the sidebar under Transcripts, press Add a folder and pick where copies should
+go. For Google Drive, install Google Drive for desktop from google.com/drive/download,
+sign in, and pick a folder inside it. OneDrive works the same way. You can add more
+than one. New transcripts and corrections are copied about once a minute, and again
+when you pause or close. If the internet is off, they go online once it is back.
+
 SONGS
 Captions can't follow singing well, so show the real words instead.
 1. In the sidebar under Songs, press Add song. Type or paste the words, with an

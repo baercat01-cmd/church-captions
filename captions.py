@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import socket
 import sys
 import threading
@@ -225,22 +226,28 @@ class Engine:
         if after:                              # some locked words belong to the next phrase
             while keep and to[keep] > len(heard):
                 keep -= 1
-        text = " ".join(words[:keep] + heard[to[keep]:])
+        # The whole phrase has been heard now, so this hearing is the best one. Words that
+        # were shown wrong are put right where they stand.
+        text = self.clean(" ".join(heard or words[:keep]))
         self.locked, self.before = words[keep:], after
-        text = self.clean(text)
+        send = []
         if re.search(r"\w", text):
             self._open(audio)
-            self.emit("final", text)
+            send.append(("final", text))
             self.sentence = text.rstrip("\"')\u201d")[-1:] in (".", "?", "!")
             self.voices.learn(audio)
             self.fresh, self.pause = True, pause
             self.ended = self.clock
         elif not self.fresh:
-            self.emit("final", "")
+            send.append(("final", ""))
             self.fresh = True
-        if self.locked:                        # keep them on screen without a blink
-            self._open(tail)
-            self.emit("partial", self.clean(" ".join(self.locked)))
+        if self.locked:                        # these stay on screen, so send both together
+            if self.fresh:
+                self.fresh = False
+                send.append(("phrase", (self.pause, self.voices.changed(tail))))
+            send.append(("partial", self.clean(" ".join(self.locked))))
+        for kind, what in send:
+            self.emit(kind, what)
 
     def feed(self, x):
         """Add audio. Call with everything that is waiting so we never fall behind."""
@@ -1101,14 +1108,20 @@ class CaptionText:
                 text = text[0].lower() + text[1:]
         gap = self.gap or ""
         new, old = (gap + text if text else ""), t.get("live", "end-1c")
-        same = len(os.path.commonprefix([new, old]))
         caret = t.index("insert")
         with self:
             t.mark_gravity("live", "left")
-            if len(old) > same:
-                t.delete(f"live+{same}c", "end-1c")
-            if len(new) > same:
-                t.insert("end-1c", new[same:])
+            # Change only the words that differ; everything else stays where it is.
+            a, b = re.findall(r"\s+|\S+", old), re.findall(r"\s+|\S+", new)
+            for op, i1, i2, j1, j2 in reversed(
+                    difflib.SequenceMatcher(None, a, b, False).get_opcodes()):
+                if op != "equal":
+                    at = len("".join(a[:i1]))
+                    size = len("".join(a[i1:i2]))
+                    if size:
+                        t.delete(f"live+{at}c", f"live+{at + size}c")
+                    if j2 > j1:
+                        t.insert(f"live+{at}c", "".join(b[j1:j2]))
             for tag in ("unseen", *(f"fade{k}" for k in range(1, self.FADE))):
                 t.tag_remove(tag, "live", "end")
             if text and typed is not None:
@@ -1178,6 +1191,25 @@ class CaptionText:
         t.after(2500, lambda: t.tag_remove("fixed", "1.0", "end"))
 
 
+def copy_new(source, target, done):
+    """Copy transcripts that are new or changed since last time. Returns what is there now.
+
+    done is {file name: time it was changed}, so one deleted from the target stays gone.
+    """
+    target = Path(target)
+    if not target.is_dir():
+        raise OSError("that folder isn't there right now")
+    done = dict(done)
+    for f in sorted(source.glob("*.txt")):
+        when = f.stat().st_mtime_ns
+        if done.get(f.name) != when:
+            part = target / (f.name + ".part")
+            shutil.copyfile(f, part)
+            part.replace(target / f.name)
+            done[f.name] = when
+    return done
+
+
 class Songs:
     """Words of songs, one text file each, with an empty line between verses."""
 
@@ -1224,7 +1256,7 @@ class App:
     ROOM = W - 4 * PAD        # width inside a section
 
     def __init__(self, tk, ttk, filedialog, messagebox):
-        self.tk, self.messagebox = tk, messagebox
+        self.tk, self.messagebox, self.filedialog = tk, messagebox, filedialog
         self.events = queue.Queue()
         self.engine = self.worker = self.transcript = self.wav = None
         self.engines = {}
@@ -1238,10 +1270,16 @@ class App:
         self.pace, self.out, self.next, self.slow = [], 0.0, 0.0, 0.0
         self.rate, self.drawn, self.solid = 0.0, "", 0
         self.came, self.every = 0.0, 0.35
+        self.seen = 0                          # letters of this phrase written so far
         try:
             self.cfg = json.loads(SETTINGS.read_text())
         except (OSError, ValueError):
             self.cfg = {}
+
+        c = self.cfg.get("copies")
+        self.copies = {k: v for k, v in c.items() if isinstance(v, dict)} \
+            if isinstance(c, dict) else {}
+        self.copying = threading.Lock()
 
         def pick(key, allowed, default):
             return self.cfg.get(key) if self.cfg.get(key) in allowed else default
@@ -1298,6 +1336,8 @@ class App:
         self.load(self.model)
         self.look()
         self.get_voices()
+        self.show_copies()
+        self.copy_often()
         r.after(50, self.poll)
 
     # window -----------------------------------------------------------
@@ -1400,7 +1440,7 @@ class App:
         foot = tk.Frame(self.side, bg=self.BG, padx=pad, pady=12)
         foot.pack(side="bottom", fill="x")
         tk.Frame(self.side, bg=self.KEY, height=1).pack(side="bottom", fill="x")
-        self.key(foot, "Transcripts", self.open_folder, side="left", fill="x", expand=True,
+        self.key(foot, "Open transcripts", self.open_folder, side="left", fill="x", expand=True,
                  padx=(0, 4))
         self.key(foot, "Clear screen", self.clear, side="left", fill="x", expand=True,
                  padx=(4, 0))
@@ -1507,6 +1547,15 @@ class App:
         self.key(f, "Edit song", lambda: self.edit_song(self.song_v.get()), side="left",
                  fill="x", expand=True, padx=(3, 0))
         label(c, "Captions wait while a song is showing.", 8)
+
+        c = section("Transcripts")
+        label(c, "Saved on this computer. Also copy them to:", 0)
+        self.copy_f = tk.Frame(c, bg=self.CARD)
+        self.copy_f.pack(fill="x")
+        self.key(c, "Add a folder...", self.add_copy)
+        self.copy_t = tk.Label(c, bg=self.CARD, fg=self.DIM, anchor="w", justify="left",
+                               wraplength=self.ROOM - 4, font=("Segoe UI", 9))
+        self.copy_t.pack(fill="x", pady=(8, 0))
 
         c = section("Speech model")
         self.model_b = self.choices(c, ("Parakeet", "Whisper"), self.set_model)
@@ -1890,7 +1939,7 @@ class App:
                         live=self.live, theme=self.theme, font=self.font,
                         weight=self.weight, window=window, full=full,
                         margins=self.caps.margins,
-                        model=self.model, share=bool(self.share), pin=self.share.pin if self.share else "")
+                        copies=self.copies, model=self.model, share=bool(self.share), pin=self.share.pin if self.share else "")
         try:
             SETTINGS.write_text(json.dumps(self.cfg))
         except OSError:
@@ -2112,6 +2161,68 @@ class App:
         except OSError as e:
             self.status["text"] = f"The correction couldn't be saved to the transcript: {e}"
 
+    # copies, such as to a Google Drive or OneDrive folder on this computer
+    def show_copies(self, note=""):
+        for w in self.copy_f.winfo_children():
+            w.destroy()
+        for folder in self.copies:
+            f = self.tk.Frame(self.copy_f, bg=self.KEY)
+            f.pack(fill="x", pady=(0, 6))
+            self.key(f, "\u2715", lambda d=folder: self.drop_copy(d), fg=self.DIM, side="right")
+            short = folder if len(folder) < 36 else "..." + folder[-33:]
+            self.tk.Label(f, text=short, bg=self.KEY, fg=self.INK, anchor="w", padx=10,
+                          font=("Segoe UI", 10)).pack(side="left", fill="x")
+        self.copy_t["text"] = note or ("" if self.copies else
+                                       "Pick a Google Drive or OneDrive folder to put them online.")
+
+    def add_copy(self):
+        d = self.filedialog.askdirectory(parent=self.root, mustexist=True,
+                                         title="Where should transcripts be copied?")
+        if not d:
+            return
+        d = str(Path(d))
+        if Path(d).resolve() == self.folder().resolve():
+            self.show_copies("Transcripts are already saved in that folder.")
+            return
+        self.copies.setdefault(d, {})
+        self.save()
+        self.show_copies("Copying...")
+        self.copy_now()
+
+    def drop_copy(self, folder):
+        self.copies.pop(folder, None)
+        self.save()
+        self.show_copies()
+
+    def copy_all(self):
+        """Runs away from the window, since an online folder can be slow."""
+        with self.copying:
+            for folder, done in list(self.copies.items()):
+                try:
+                    self.events.put(("copied", (folder, copy_new(self.folder(), folder, done), "")))
+                except OSError as e:
+                    self.events.put(("copied", (folder, None, str(e))))
+
+    def copy_now(self):
+        if self.copies and not self.copying.locked():
+            threading.Thread(target=self.copy_all, daemon=True).start()
+
+    def copy_often(self):
+        self.copy_now()
+        self.root.after(60000, self.copy_often)
+
+    def copied(self, folder, done, problem):
+        if folder not in self.copies:          # removed meanwhile
+            return
+        if problem:
+            self.copy_t["text"] = (f"Couldn't copy to {Path(folder).name or folder}: {problem}. "
+                                   "It will keep trying.")
+            return
+        if done != self.copies[folder]:
+            self.copies[folder] = done
+            self.save()
+        self.copy_t["text"] = f"Copied {dt.datetime.now():%I:%M %p}".replace(" 0", " ")
+
     def finish(self, text):
         """A phrase is done: put it on screen, share it and save it."""
         line = len(self.doc.lines)
@@ -2159,6 +2270,8 @@ class App:
             step = min(move, max(0.0, end - self.out))
             self.out += step
             move -= step
+            if kind == "partial":
+                self.seen = min(int(self.out), len(text))
             if self.out < end:
                 n = int(self.out)
                 stop = text.find(" ", n)
@@ -2169,7 +2282,14 @@ class App:
             if kind == "final":
                 self.pace.pop(0)
                 self.finish(text)
-                self.out, self.solid = 0.0, 0
+                # Words already written that belong to the next sentence stay written.
+                nxt = next((p for p in self.pace if p[0] != "phrase"), None)
+                self.out = 0.0
+                if nxt and self.seen > len(text) + 1:
+                    n = min(self.seen - len(text) - 1, len(nxt[1]))
+                    self.out = float(len(nxt[1]) if nxt[1].find(" ", n) < 0
+                                     else nxt[1].find(" ", n))
+                self.solid, self.seen = int(self.out), 0
                 continue
             if self.drawn != text:
                 self.drawn = text
@@ -2184,7 +2304,7 @@ class App:
                 self.caps.paras.phrase(*text)
             elif kind == "final":
                 self.finish(text)
-        self.pace, self.out = [], 0.0
+        self.pace, self.out, self.seen = [], 0.0, 0
 
     # start / stop -----------------------------------------------------
     def toggle(self):
@@ -2239,6 +2359,7 @@ class App:
         self.show_hold()
         if not self.status["text"].startswith("Error"):
             self.say("Paused." if asked else "Recording finished.")
+        self.copy_now()
 
     def watch(self):
         """If Whisper can't keep up for several seconds, go back to Parakeet."""
@@ -2267,6 +2388,8 @@ class App:
                 elif kind == "error":
                     self.say("Error: " + val)
                     self.flag(self.RED)
+                elif kind == "copied":
+                    self.copied(*val)
                 elif kind == "loaded":
                     self.loaded(*val)
                 elif kind == "newer":
@@ -2315,6 +2438,14 @@ class App:
         self.flush_words()
         self.sync()
         self.save()
+        if self.copies:                        # a last copy, without hanging on a slow drive
+            last = threading.Thread(target=self.copy_all, daemon=True)
+            last.start()
+            last.join(8)
+            while not self.events.empty():
+                kind, val = self.events.get_nowait()
+                if kind == "copied":
+                    self.copied(*val)
         self.root.destroy()
 
 
